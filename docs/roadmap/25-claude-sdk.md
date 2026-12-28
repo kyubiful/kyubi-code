@@ -1,0 +1,1503 @@
+[← Paso 24](24-worktrees.md) · [Índice](../ROADMAP.md) · [Paso 26 →](26-anthropic-api.md)
+
+# Paso 25 — Claude con tu suscripción (Agent SDK)
+
+*Fase G — Más providers*
+
+**Objetivo**: usar Claude con tu suscripción Pro/Max de forma legítima.
+
+Los términos de Anthropic no permiten usar el token OAuth de la suscripción desde harnesses de terceros llamando a la API directamente. El **Claude Agent SDK** sí: lanza Claude Code por debajo con tu login (`claude login`). La diferencia importante es que **el loop lo ejecuta el SDK, no tú**. Este paso enseña cómo integrar un agente "delegado" sin que el resto del harness lo note.
+
+**1. Refactor: `core/tool-runner.ts`.** Toda la ejecución de una tool (hooks, permisos, preguntas, eventos) sale de `agent.ts` a un `ToolRunner`. Así nuestro loop y el agente delegado ejecutan las tools exactamente igual. Es un refactor típico: aparece en cuanto hay un segundo usuario de un código.
+
+**2. `AgentRunner`** gana `enqueue`, y el harness trabaja con esa interfaz. `newRunner()` crea el agente adecuado para el provider.
+
+**3. `providers/claude-sdk.ts`:**
+
+- `ClaudeSdkAgent` llama a `query()` del SDK con `tools: []` (sin las tools de Claude Code), `settingSources: []` (sin tu `CLAUDE.md` ni tus settings de Claude Code: manda la config de kyubi), **nuestras tools** expuestas con un servidor MCP en proceso (`createSdkMcpServer`) y `canUseTool` conectado a nuestros permisos.
+- `SdkMessageMapper` traduce los mensajes del SDK a nuestros eventos y mensajes, así las sesiones y la UI funcionan igual. El SDK manda cada mensaje del asistente en varios trozos con el mismo id, que se agrupan.
+- El SDK lleva su propia sesión: su id se guarda como entrada `meta` (`provider_session`) para retomarla con `--continue`. Si el SDK no conoce la conversación (después de `/model`, un rewind o un fork), se le pasa como texto (`transcript`).
+- `ClaudeSdkProvider` es un provider "de un solo turno" sin tools, para lo que no necesita loop: títulos y resúmenes de compaction.
+
+## Instala
+
+````bash
+bun add @anthropic-ai/claude-agent-sdk
+````
+
+## Código
+
+Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (líneas con `+` se añaden, con `-` se quitan, el resto es contexto para ubicarte).
+
+### `src/harness.ts` (cambios)
+
+````diff
+@@ -7,7 +7,7 @@ import { builtinCommands } from './commands/builtin.ts'
+ import { loadCustomCommands } from './commands/custom.ts'
+ import { CommandRegistry, parseCommand } from './commands/index.ts'
+ import type { Command } from './commands/types.ts'
+-import { Agent, type Compacted } from './core/agent.ts'
++import { Agent, type AgentRunner, type Compacted } from './core/agent.ts'
+ import { Channel } from './core/channel.ts'
+ import {
+   configPaths,
+@@ -32,6 +32,10 @@ import { messageText, newId, type Message, type Usage } from './core/types.ts'
+ import { UsageTracker } from './core/usage.ts'
+ import { HookRunner } from './hooks/runner.ts'
+ import { McpManager } from './mcp/manager.ts'
++import {
++  ClaudeSdkAgent,
++  PROVIDER_ID as CLAUDE_ID,
++} from './providers/claude-sdk.ts'
+ import { createProvider } from './providers/index.ts'
+ import {
+   loadSkills,
+@@ -65,6 +69,19 @@ export type HarnessOptions = {
+   session?: SessionStore // sesión retomada; si no, se crea una nueva
+ }
+ 
++type RunnerOptions = {
++  model: string
++  tools: ToolRegistry
++  system: string
++  cwd: string
++  sessionId: string
++  messages?: Message[]
++  sdkSessionId?: string
++  agentId?: string
++  parentAgentId?: string
++  main: boolean // agente principal (los subagentes no tienen recordatorios ni compaction)
++}
++
+ export type CreateOptions = {
+   cwd: string
+   overrides?: ConfigInput // flags de la CLI
+@@ -86,7 +103,7 @@ export class Harness {
+   // Cambian con /model, /clear y /resume
+   provider: Provider
+   model: ModelInfo
+-  agent: Agent
++  agent: AgentRunner
+   session: SessionStore
+   private lastMessageId: string | null = null
+   // Un único diálogo a la vez, aunque pregunten varios subagentes en paralelo
+@@ -193,7 +210,10 @@ export class Harness {
+     ])
+     this.session = opts.session ?? SessionStore.create(this.cwd)
+     this.tasks.tasks = this.session.tasks()
+-    this.agent = this.createAgent(this.session.messages())
++    this.agent = this.createAgent(
++      this.session.messages(),
++      this.session.providerSession(CLAUDE_ID),
++    )
+ 
+     const agents = opts.agents ?? builtinAgents
+     if (agents.length) {
+@@ -232,8 +252,7 @@ export class Harness {
+     })
+     session.append({ type: 'meta', key: 'title', value: input.description })
+ 
+-    const agent = new Agent({
+-      provider: this.provider,
++    const agent = this.newRunner({
+       model: definition.model
+         ? findModel(this.provider, definition.model).id
+         : this.model.id,
+@@ -243,9 +262,7 @@ export class Harness {
+       agentId: `${definition.name}-${newId().slice(0, 6)}`,
+       parentAgentId: ctx.agentId,
+       sessionId: session.id,
+-      permissions: this.permissions,
+-      hooks: this.hooks,
+-      dialogs: this.dialogs,
++      main: false,
+     })
+ 
+     let turns = 0
+@@ -276,21 +293,41 @@ export class Harness {
+     return `${answer || '(el subagente no devolvió texto)'}\n\n[subagente ${definition.name}: ${turns} turno/s, transcripción ${session.id.slice(0, 8)}]`
+   }
+ 
+-  private createAgent(messages: Message[]): Agent {
+-    return new Agent({
+-      provider: this.provider,
++  // `sdkSessionId`: al retomar una sesión de Claude (paso 25), la del lado del SDK
++  private createAgent(messages: Message[], sdkSessionId?: string): AgentRunner {
++    return this.newRunner({
+       model: this.model.id,
+       tools: this.tools,
+       system: this.system,
+       cwd: this.cwd,
+       sessionId: this.session.id,
++      messages,
++      sdkSessionId,
++      main: true,
++    })
++  }
++
++  // Crea el agente adecuado para el provider: nuestro loop o el delegado de Claude
++  private newRunner(opts: RunnerOptions): AgentRunner {
++    const shared = {
+       permissions: this.permissions,
+       hooks: this.hooks,
+       dialogs: this.dialogs,
+-      reminder: () => this.tasks.reminder(),
+-      maybeCompact: (messages, lastUsage, signal) =>
+-        this.maybeCompact(messages, lastUsage, signal),
+-      messages,
++    }
++    if (this.provider.id === CLAUDE_ID) {
++      // El SDK hace su propia compaction: no le pasamos maybeCompact
++      return new ClaudeSdkAgent({ ...opts, ...shared })
++    }
++    return new Agent({
++      ...opts,
++      ...shared,
++      provider: this.provider,
++      // El recordatorio de tareas y la compaction automática, solo en el principal
++      reminder: opts.main ? () => this.tasks.reminder() : undefined,
++      maybeCompact: opts.main
++        ? (messages, lastUsage, signal) =>
++            this.maybeCompact(messages, lastUsage, signal)
++        : undefined,
+     })
+   }
+ 
+@@ -334,7 +371,10 @@ export class Harness {
+     this.session = session
+     this.tasks.tasks = session.tasks()
+     this.usage.reset()
+-    this.agent = this.createAgent(session.messages())
++    this.agent = this.createAgent(
++      session.messages(),
++      session.providerSession(CLAUDE_ID),
++    )
+   }
+ 
+   // Copia la conversación a una sesión nueva y sigue en ella
+@@ -461,6 +501,13 @@ export class Harness {
+       case 'tasks_updated':
+         this.session.append({ type: 'tasks', tasks: event.tasks })
+         break
++      case 'provider_session':
++        this.session.append({
++          type: 'meta',
++          key: 'provider_session',
++          value: { provider: event.provider, id: event.id },
++        })
++        break
+       case 'compaction':
+         this.session.append({
+           type: 'compaction',
+````
+
+### `src/core/agent.ts` (archivo completo)
+
+````ts
+// El agent loop: llama al modelo, ejecuta las tools que pide y repite.
+import type { HookRunner } from '../hooks/runner.ts'
+import { Channel } from './channel.ts'
+import type { AgentEvent } from './events.ts'
+import { Mutex } from './mutex.ts'
+import type { Permissions } from './permissions.ts'
+import { ProviderError, type Provider, type StopReason } from './provider.ts'
+import {
+  cancelled,
+  ToolRunner,
+  type Emit,
+  type ToolOutput,
+  type ToolResultBlock,
+  type ToolUse,
+} from './tool-runner.ts'
+import { errorMessage, type ToolRegistry } from './tools.ts'
+import {
+  newId,
+  userMessage,
+  type ContentBlock,
+  type Message,
+  type Usage,
+} from './types.ts'
+
+export type AgentOptions = {
+  provider: Provider
+  model: string
+  tools: ToolRegistry
+  system: string
+  cwd: string
+  maxTurns?: number
+  agentId?: string
+  parentAgentId?: string
+  messages?: Message[] // historial previo (resume, paso 17)
+  retryBaseMs?: number // espera antes del primer reintento (los tests usan 0)
+  sessionId?: string // se pasa al provider para la caché de prompts
+  permissions?: Permissions // sin permisos (tests), todo se permite
+  // Texto que se añade al final de cada petición sin guardarlo en el historial
+  // (p.ej. el recordatorio de tareas abiertas)
+  reminder?: () => string | undefined
+  hooks?: HookRunner // paso 20
+  dialogs?: Mutex // los subagentes comparten el del agente principal (paso 23)
+  // Antes de cada llamada al modelo: si devuelve algo, el historial se sustituye por
+  // la versión compactada (paso 19). Lo decide el harness, que conoce la config.
+  maybeCompact?: (
+    messages: Message[],
+    lastUsage: Usage | undefined,
+    signal: AbortSignal,
+  ) => Promise<Compacted | undefined>
+}
+
+export type Compacted = {
+  messages: Message[]
+  summary: string
+  summaryId: string
+  firstKeptId: string | null
+}
+
+// Lo que la UI y los subagentes necesitan de un agente. En el paso 25 lo
+// implementa también el agente delegado de Claude.
+export interface AgentRunner {
+  run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent>
+  enqueue(text: string): void
+  readonly messages: Message[]
+}
+
+const MAX_RETRIES = 3
+
+export class Agent implements AgentRunner {
+  readonly id: string
+  messages: Message[]
+  // Mensajes que el usuario escribe mientras el agente trabaja
+  private queued: string[] = []
+  // Hooks, permisos y ejecución de cada tool
+  private toolRunner: ToolRunner
+  // Uso del último turno: decide si hay que compactar
+  private lastUsage: Usage | undefined
+
+  constructor(private opts: AgentOptions) {
+    this.id = opts.agentId ?? 'main'
+    this.messages = opts.messages ?? []
+    this.toolRunner = new ToolRunner({
+      tools: opts.tools,
+      cwd: opts.cwd,
+      agentId: this.id,
+      // Un solo diálogo con el usuario a la vez (compartido con los subagentes)
+      dialogs: opts.dialogs ?? new Mutex(),
+      permissions: opts.permissions,
+      hooks: opts.hooks,
+    })
+  }
+
+  run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent> {
+    const channel = new Channel<AgentEvent>()
+    const emit: Emit = (event) =>
+      channel.push({
+        ...event,
+        agentId: this.id,
+        parentAgentId: this.opts.parentAgentId,
+      })
+    // Los eventos de los subagentes ya traen su agentId: se reenvían tal cual
+    const out: ToolOutput = { emit, forward: (event) => channel.push(event) }
+
+    this.loop(input, signal, out)
+      .catch((error) => {
+        emit({ type: 'error', error: errorMessage(error), retryable: false })
+        emit({ type: 'done', reason: 'error' })
+      })
+      .finally(() => channel.close())
+
+    return channel
+  }
+
+  // Añade un mensaje del usuario que se entregará al modelo al final del turno actual
+  enqueue(text: string): void {
+    this.queued.push(text)
+  }
+
+  private async loop(input: string, signal: AbortSignal, out: ToolOutput) {
+    const { emit } = out
+    this.addMessage(userMessage(input), emit)
+    const maxTurns = this.opts.maxTurns ?? 50
+
+    for (let turn = 1; turn <= maxTurns; turn++) {
+      await this.compactIfNeeded(signal, emit)
+      emit({ type: 'turn_start', turn })
+      const { blocks, stopReason } = await this.streamTurn(signal, emit)
+      if (blocks.length) {
+        this.addMessage(
+          { id: newId(), role: 'assistant', content: blocks },
+          emit,
+        )
+      }
+      emit({ type: 'turn_end', turn, stopReason })
+
+      const toolUses = blocks.filter((block) => block.type === 'tool_use')
+      if (toolUses.length) {
+        // Cada tool_use necesita SIEMPRE su tool_result, también si se cancela
+        const results: ContentBlock[] = await this.runTools(
+          toolUses,
+          signal,
+          out,
+        )
+        // Los mensajes en cola viajan junto a los resultados
+        for (const text of this.takeQueued())
+          results.push({ type: 'text', text })
+        this.addMessage({ id: newId(), role: 'user', content: results }, emit)
+      }
+      if (signal.aborted) return emit({ type: 'done', reason: 'aborted' })
+      if (!toolUses.length) {
+        // Si el usuario escribió mientras el modelo respondía, se sigue con eso
+        const queued = this.takeQueued()
+        if (!queued.length) return emit({ type: 'done', reason: 'completed' })
+        this.addMessage(userMessage(queued.join('\n\n')), emit)
+      }
+    }
+    emit({ type: 'done', reason: 'max_turns' })
+  }
+
+  // Una llamada al modelo. Acumula los eventos en bloques y los reenvía a la UI.
+  private async streamTurn(
+    signal: AbortSignal,
+    emit: Emit,
+  ): Promise<{ blocks: ContentBlock[]; stopReason: StopReason }> {
+    for (let attempt = 1; ; attempt++) {
+      const blocks: ContentBlock[] = []
+      let stopReason: StopReason = 'end_turn'
+      let streamed = false
+      try {
+        const stream = this.opts.provider.stream(
+          {
+            model: this.opts.model,
+            system: this.opts.system,
+            messages: this.withReminder(),
+            tools: this.opts.tools.specs(),
+            sessionId: this.opts.sessionId,
+          },
+          signal,
+        )
+        for await (const event of stream) {
+          streamed = true
+          switch (event.type) {
+            case 'text_delta': {
+              const last = blocks.at(-1)
+              if (last?.type === 'text') last.text += event.text
+              else blocks.push({ type: 'text', text: event.text })
+              emit(event)
+              break
+            }
+            case 'thinking_delta': {
+              const last = blocks.at(-1)
+              if (last?.type === 'thinking') last.text += event.text
+              else blocks.push({ type: 'thinking', text: event.text })
+              emit(event)
+              break
+            }
+            case 'thinking_end': {
+              const last = blocks.at(-1)
+              if (last?.type === 'thinking')
+                last.providerData = event.providerData
+              else {
+                blocks.push({
+                  type: 'thinking',
+                  text: '',
+                  providerData: event.providerData,
+                })
+              }
+              break
+            }
+            case 'tool_use':
+              blocks.push({ ...event, type: 'tool_use' })
+              break
+            case 'usage':
+              this.lastUsage = event.usage
+              emit(event)
+              break
+            case 'done':
+              stopReason = event.stopReason
+              break
+          }
+        }
+        return { blocks, stopReason }
+      } catch (error) {
+        // Cancelado por el usuario: nos quedamos con lo que haya llegado
+        if (signal.aborted) return { blocks, stopReason: 'aborted' }
+        // Reintentar solo si es un error temporal y aún no se ha emitido nada
+        const retryable =
+          error instanceof ProviderError && error.retryable && !streamed
+        if (!retryable || attempt >= MAX_RETRIES) throw error
+        emit({ type: 'error', error: errorMessage(error), retryable: true })
+        await sleep(
+          (this.opts.retryBaseMs ?? 1000) * 2 ** (attempt - 1),
+          signal,
+        )
+      }
+    }
+  }
+
+  // Las tools de solo lectura seguidas se ejecutan en paralelo; las que escriben,
+  // una a una y en orden (dos edits al mismo archivo a la vez se pisarían).
+  private async runTools(
+    toolUses: ToolUse[],
+    signal: AbortSignal,
+    out: ToolOutput,
+  ): Promise<ToolResultBlock[]> {
+    const results: ToolResultBlock[] = []
+    let batch: ToolUse[] = []
+    const run = (use: ToolUse) => this.toolRunner.run(use, signal, out)
+    const flush = async () => {
+      results.push(...(await Promise.all(batch.map(run))))
+      batch = []
+    }
+    for (const use of toolUses) {
+      if (this.opts.tools.get(use.name)?.readOnly) {
+        batch.push(use)
+      } else {
+        await flush()
+        results.push(signal.aborted ? cancelled(use) : await run(use))
+      }
+    }
+    await flush()
+    return results
+  }
+
+  // Copia del historial con el recordatorio añadido al último mensaje del usuario
+  private withReminder(): Message[] {
+    const reminder = this.opts.reminder?.()
+    const last = this.messages.at(-1)
+    if (!reminder || last?.role !== 'user') return this.messages
+    return [
+      ...this.messages.slice(0, -1),
+      { ...last, content: [...last.content, { type: 'text', text: reminder }] },
+    ]
+  }
+
+  private async compactIfNeeded(signal: AbortSignal, emit: Emit) {
+    const compacted = await this.opts.maybeCompact?.(
+      this.messages,
+      this.lastUsage,
+      signal,
+    )
+    if (!compacted) return
+    const tokensBefore =
+      (this.lastUsage?.inputTokens ?? 0) + (this.lastUsage?.outputTokens ?? 0)
+    this.messages = compacted.messages
+    this.lastUsage = undefined
+    emit({
+      type: 'compaction',
+      summary: compacted.summary,
+      summaryId: compacted.summaryId,
+      firstKeptId: compacted.firstKeptId,
+      tokensBefore,
+    })
+  }
+
+  private takeQueued(): string[] {
+    const queued = this.queued
+    this.queued = []
+    return queued
+  }
+
+  private addMessage(message: Message, emit: Emit) {
+    this.messages.push(message)
+    emit({ type: 'message_added', message })
+  }
+}
+
+// sleep que termina antes si se cancela
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      { once: true },
+    )
+  })
+}
+````
+
+### `src/core/events.ts` (cambios)
+
+````diff
+@@ -37,6 +37,7 @@ export type AgentEventBody =
+       firstKeptId: string | null
+       tokensBefore: number
+     }
++  | { type: 'provider_session'; provider: string; id: string } // sesión del lado del provider (paso 25)
+   | { type: 'file_changed'; change: FileChange } // write/edit: se guarda como checkpoint
+   | { type: 'select_request'; request: SelectRequest } // un /comando pide elegir algo
+ 
+````
+
+### `src/core/tool-runner.ts` (nuevo)
+
+````ts
+// Ejecución de una tool con todo lo que la rodea: hooks, permisos, preguntas al
+// usuario y eventos. Lo usan los dos tipos de agente: el loop propio (agent.ts) y el
+// agente delegado de Claude (paso 25), así ambos se comportan igual.
+import type { HookRunner } from '../hooks/runner.ts'
+import type { AgentEvent, AgentEventBody } from './events.ts'
+import type { Mutex } from './mutex.ts'
+import type { PermissionAnswer, Permissions } from './permissions.ts'
+import type { QuestionAnswer } from './questions.ts'
+import type { ToolContext, ToolRegistry, ToolResult } from './tools.ts'
+import { newId, type ContentBlock } from './types.ts'
+
+export type Emit = (event: AgentEventBody) => void
+export type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>
+export type ToolResultBlock = Extract<ContentBlock, { type: 'tool_result' }>
+
+export type ToolRunnerOptions = {
+  tools: ToolRegistry
+  cwd: string
+  agentId: string
+  dialogs: Mutex // un solo diálogo con el usuario a la vez
+  permissions?: Permissions // sin permisos (tests), todo se permite
+  hooks?: HookRunner
+}
+
+// Cómo emite eventos el agente que usa el runner
+export type ToolOutput = {
+  emit: Emit
+  forward: (event: AgentEvent) => void // reenvía tal cual (eventos de subagentes)
+}
+
+export class ToolRunner {
+  constructor(private opts: ToolRunnerOptions) {}
+
+  get tools(): ToolRegistry {
+    return this.opts.tools
+  }
+
+  // skipPermission: el permiso ya se ha comprobado antes (el SDK de Claude lo pide aparte)
+  async run(
+    use: ToolUse,
+    signal: AbortSignal,
+    out: ToolOutput,
+    { skipPermission = false } = {},
+  ): Promise<ToolResultBlock> {
+    if (signal.aborted) return cancelled(use)
+    const { emit } = out
+    emit({
+      type: 'tool_start',
+      toolUseId: use.id,
+      name: use.name,
+      input: use.input,
+    })
+    const started = performance.now()
+    const result = await this.execute(use, signal, out, skipPermission)
+    emit({
+      type: 'tool_end',
+      toolUseId: use.id,
+      name: use.name,
+      result: result.content,
+      isError: result.isError,
+      durationMs: Math.round(performance.now() - started),
+    })
+    return {
+      type: 'tool_result',
+      toolUseId: use.id,
+      content: result.content,
+      isError: result.isError,
+    }
+  }
+
+  private async execute(
+    use: ToolUse,
+    signal: AbortSignal,
+    out: ToolOutput,
+    skipPermission: boolean,
+  ): Promise<ToolResult> {
+    const hooks = this.opts.hooks
+    const warn = (warnings?: string[]) =>
+      warnings?.forEach((text) =>
+        out.emit({ type: 'notice', level: 'error', text }),
+      )
+
+    // PreToolUse: los hooks pueden bloquear la tool o cambiar su input
+    let input = use.input
+    if (hooks?.has('PreToolUse')) {
+      const pre = await hooks.run(
+        { event: 'PreToolUse', toolName: use.name, input },
+        use.name,
+      )
+      warn(pre.warnings)
+      if (pre.decision === 'block') {
+        return {
+          content: `Bloqueado por un hook: ${pre.reason ?? ''}`,
+          isError: true,
+        }
+      }
+      if (pre.updatedInput !== undefined) input = pre.updatedInput
+    }
+
+    const denied = skipPermission
+      ? null
+      : await this.checkPermission(use.name, input, signal, out.emit)
+    if (denied) return { content: denied, isError: true }
+
+    const result = await this.opts.tools.run(
+      use.name,
+      input,
+      this.context(signal, out),
+    )
+
+    // PostToolUse: los hooks pueden añadir información para el modelo
+    if (hooks?.has('PostToolUse')) {
+      const post = await hooks.run(
+        {
+          event: 'PostToolUse',
+          toolName: use.name,
+          input,
+          result: result.content,
+          isError: result.isError,
+        },
+        use.name,
+      )
+      warn(post.warnings)
+      if (post.additionalContext) {
+        result.content += `\n\n<hook>\n${post.additionalContext}\n</hook>`
+      }
+      if (post.decision === 'block')
+        result.content += `\n\n<hook>\n${post.reason ?? ''}\n</hook>`
+    }
+    return result
+  }
+
+  // Devuelve null si se puede ejecutar, o el mensaje para el modelo si no
+  async checkPermission(
+    name: string,
+    input: unknown,
+    signal: AbortSignal,
+    emit: Emit,
+  ): Promise<string | null> {
+    const permissions = this.opts.permissions
+    const tool = this.opts.tools.get(name)
+    // Sin permisos configurados (tests) o tool inexistente: el registry se encarga
+    if (!permissions || !tool) return null
+    // Con un input inválido no hay nada que ejecutar: el registry dará el error
+    const parsed = tool.schema.safeParse(input)
+    if (!parsed.success) return null
+
+    const target = tool.permissionTarget?.(parsed.data)
+    // Se evalúa dentro del mutex: si mientras esperábamos el usuario respondió
+    // "permitir siempre" a una petición igual, ya no hace falta preguntar
+    return this.opts.dialogs.run(async () => {
+      const decision = permissions.evaluate(tool, target)
+      if (decision === 'allow') return null
+      if (decision === 'deny' || !permissions.interactive) {
+        return permissions.denialMessage(tool, false)
+      }
+      const answer = await askUser<PermissionAnswer>(
+        signal,
+        'deny',
+        (respond) =>
+          emit({
+            type: 'permission_request',
+            request: {
+              requestId: newId(),
+              toolName: name,
+              input,
+              target,
+              respond,
+            },
+          }),
+      )
+      if (answer === 'deny') return permissions.denialMessage(tool, true)
+      if (answer === 'allow_always')
+        await permissions.allowAlways(tool.name, target)
+      return null
+    })
+  }
+
+  private context(signal: AbortSignal, out: ToolOutput): ToolContext {
+    const interactive = this.opts.permissions?.interactive ?? true
+    return {
+      cwd: this.opts.cwd,
+      signal,
+      agentId: this.opts.agentId,
+      emit: out.emit,
+      forward: out.forward,
+      // Los cambios de archivos viajan como eventos: así llegan a la sesión en orden
+      recordFileChange: (change) => out.emit({ type: 'file_changed', change }),
+      ask: interactive
+        ? {
+            question: (questions) =>
+              this.opts.dialogs.run(() =>
+                askUser<QuestionAnswer[] | null>(signal, null, (respond) =>
+                  out.emit({
+                    type: 'question_request',
+                    request: { requestId: newId(), questions, respond },
+                  }),
+                ),
+              ),
+          }
+        : undefined,
+    }
+  }
+}
+
+// Emite una petición a la UI y espera a que llame a respond().
+// Si el usuario cancela el turno mientras tanto, se responde `onAbort`.
+async function askUser<T>(
+  signal: AbortSignal,
+  onAbort: T,
+  send: (respond: (answer: T) => void) => void,
+): Promise<T> {
+  if (signal.aborted) return onAbort
+  const { promise, resolve } = Promise.withResolvers<T>()
+  const abort = () => resolve(onAbort)
+  signal.addEventListener('abort', abort, { once: true })
+  send(resolve)
+  try {
+    return await promise
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
+export function cancelled(use: ToolUse): ToolResultBlock {
+  return {
+    type: 'tool_result',
+    toolUseId: use.id,
+    content: 'Cancelado por el usuario',
+    isError: true,
+  }
+}
+````
+
+### `src/providers/claude-sdk.ts` (nuevo)
+
+````ts
+// Claude con tu suscripción (Pro/Max) a través del Claude Agent SDK.
+//
+// Los términos de Anthropic no permiten usar el token OAuth de la suscripción desde
+// harnesses de terceros llamando a la API directamente. El Agent SDK sí: lanza
+// Claude Code por debajo con tu login (`claude login`). La diferencia importante es
+// que el loop lo ejecuta el SDK, no nosotros. Por eso aquí hay dos piezas:
+//
+// - ClaudeSdkProvider: un Provider "de un solo turno" (sin tools) para lo que no
+//   necesita loop: títulos de sesión y resúmenes de compaction.
+// - ClaudeSdkAgent: un AgentRunner que delega el loop en el SDK. Le damos NUESTRAS
+//   tools mediante un servidor MCP en proceso y desactivamos las suyas; los permisos,
+//   hooks y eventos pasan por el mismo ToolRunner que usa nuestro loop.
+import {
+  createSdkMcpServer,
+  query,
+  tool,
+  type Options,
+  type SDKMessage,
+} from '@anthropic-ai/claude-agent-sdk'
+import { z } from 'zod'
+import type { AgentRunner } from '../core/agent.ts'
+import { Channel } from '../core/channel.ts'
+import type { AgentEvent, AgentEventBody } from '../core/events.ts'
+import type { HookRunner } from '../hooks/runner.ts'
+import { Mutex } from '../core/mutex.ts'
+import type { Permissions } from '../core/permissions.ts'
+import type {
+  ModelInfo,
+  Provider,
+  ProviderEvent,
+  StopReason,
+  StreamRequest,
+} from '../core/provider.ts'
+import { ToolRunner, type Emit, type ToolOutput } from '../core/tool-runner.ts'
+import { errorMessage, type AnyTool, type ToolRegistry } from '../core/tools.ts'
+import {
+  messageText,
+  newId,
+  userMessage,
+  type ContentBlock,
+  type Message,
+  type Usage,
+} from '../core/types.ts'
+
+export const PROVIDER_ID = 'claude'
+type DoneEvent = Extract<AgentEventBody, { type: 'done' }>
+const SERVER_NAME = 'kyubi' // nuestras tools llegan al modelo como mcp__kyubi__<tool>
+const PREFIX = `mcp__${SERVER_NAME}__`
+
+// El SDK acepta alias que siempre apuntan al modelo más reciente de cada familia
+const MODELS: ModelInfo[] = [
+  {
+    id: 'sonnet',
+    name: 'Claude Sonnet',
+    contextWindow: 200_000,
+    maxOutputTokens: 64_000,
+    supportsThinking: true,
+  },
+  {
+    id: 'opus',
+    name: 'Claude Opus',
+    contextWindow: 200_000,
+    maxOutputTokens: 32_000,
+    supportsThinking: true,
+  },
+  {
+    id: 'haiku',
+    name: 'Claude Haiku',
+    contextWindow: 200_000,
+    maxOutputTokens: 32_000,
+    supportsThinking: true,
+  },
+]
+
+// Opciones comunes: sin tools ni configuración de Claude Code (CLAUDE.md, settings...):
+// manda la configuración de kyubi
+function baseOptions(model: string, system: string, cwd: string): Options {
+  return {
+    model,
+    systemPrompt: system,
+    cwd,
+    tools: [], // desactiva las tools integradas (Read, Bash...)
+    settingSources: [],
+    includePartialMessages: true, // eventos de streaming (texto token a token)
+    env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'kyubi-code/0.1' },
+  }
+}
+
+export class ClaudeSdkProvider implements Provider {
+  readonly id = PROVIDER_ID
+
+  models(): ModelInfo[] {
+    return MODELS
+  }
+
+  // Un turno sin tools: el historial va como texto en el prompt
+  async *stream(
+    req: StreamRequest,
+    signal: AbortSignal,
+  ): AsyncIterable<ProviderEvent> {
+    const abortController = new AbortController()
+    signal.addEventListener('abort', () => abortController.abort(), {
+      once: true,
+    })
+    const prompt = transcript(req.messages)
+    const messages = query({
+      prompt,
+      options: {
+        ...baseOptions(req.model, req.system, process.cwd()),
+        maxTurns: 1,
+        persistSession: false,
+        abortController,
+      },
+    })
+    for await (const message of messages) {
+      if (message.type === 'stream_event') {
+        const event = message.event
+        if (
+          event.type === 'content_block_delta' &&
+          event.delta.type === 'text_delta'
+        ) {
+          yield { type: 'text_delta', text: event.delta.text }
+        }
+      } else if (message.type === 'result') {
+        yield { type: 'usage', usage: toUsage(message.usage) }
+        yield { type: 'done', stopReason: 'end_turn' }
+      }
+    }
+  }
+}
+
+export type ClaudeSdkAgentOptions = {
+  model: string
+  system: string
+  cwd: string
+  tools: ToolRegistry
+  permissions?: Permissions
+  hooks?: HookRunner
+  dialogs?: Mutex
+  agentId?: string
+  parentAgentId?: string
+  messages?: Message[]
+  sdkSessionId?: string // para continuar la conversación del lado del SDK
+  maxTurns?: number
+}
+
+export class ClaudeSdkAgent implements AgentRunner {
+  readonly id: string
+  messages: Message[]
+  private sdkSessionId: string | undefined
+  private queued: string[] = []
+  private toolRunner: ToolRunner
+
+  constructor(private opts: ClaudeSdkAgentOptions) {
+    this.id = opts.agentId ?? 'main'
+    this.messages = opts.messages ?? []
+    this.sdkSessionId = opts.sdkSessionId
+    this.toolRunner = new ToolRunner({
+      tools: opts.tools,
+      cwd: opts.cwd,
+      agentId: this.id,
+      dialogs: opts.dialogs ?? new Mutex(),
+      permissions: opts.permissions,
+      hooks: opts.hooks,
+    })
+  }
+
+  enqueue(text: string): void {
+    this.queued.push(text)
+  }
+
+  run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent> {
+    const channel = new Channel<AgentEvent>()
+    const emit: Emit = (event) =>
+      channel.push({
+        ...event,
+        agentId: this.id,
+        parentAgentId: this.opts.parentAgentId,
+      })
+    const out: ToolOutput = { emit, forward: (event) => channel.push(event) }
+
+    this.loop(input, signal, out)
+      .catch((error) => {
+        if (signal.aborted) return emit({ type: 'done', reason: 'aborted' })
+        emit({ type: 'error', error: errorMessage(error), retryable: false })
+        emit({ type: 'done', reason: 'error' })
+      })
+      .finally(() => channel.close())
+    return channel
+  }
+
+  private async loop(input: string, signal: AbortSignal, out: ToolOutput) {
+    let prompt: string | undefined = input
+    while (prompt !== undefined) {
+      const done = await this.runQuery(prompt, signal, out)
+      if (done.reason !== 'completed' || signal.aborted) return out.emit(done)
+      // Lo que el usuario escribió mientras tanto se envía como un mensaje nuevo
+      const queued = this.queued.splice(0)
+      prompt = queued.length ? queued.join('\n\n') : undefined
+      if (prompt === undefined) out.emit(done)
+    }
+  }
+
+  private async runQuery(
+    input: string,
+    signal: AbortSignal,
+    out: ToolOutput,
+  ): Promise<DoneEvent> {
+    const user = userMessage(input)
+    // Sin sesión del SDK pero con historial (cambio de modelo, rewind, fork...):
+    // el SDK no conoce la conversación, así que se la pasamos como texto
+    const prompt =
+      !this.sdkSessionId && this.messages.length
+        ? `${transcript(this.messages)}\n\n---\n\n${input}`
+        : input
+    this.addMessage(user, out.emit)
+
+    const abortController = new AbortController()
+    signal.addEventListener('abort', () => abortController.abort(), {
+      once: true,
+    })
+    const mapper = new SdkMessageMapper(out.emit, (message) =>
+      this.addMessage(message, out.emit),
+    )
+
+    const messages = query({
+      prompt,
+      options: {
+        ...baseOptions(this.opts.model, this.opts.system, this.opts.cwd),
+        mcpServers: {
+          [SERVER_NAME]: createSdkMcpServer({
+            name: SERVER_NAME,
+            tools: this.opts.tools
+              .list()
+              .map((t) => this.sdkTool(t, signal, out)),
+          }),
+        },
+        // El SDK pregunta aquí antes de cada tool: usamos nuestros permisos
+        canUseTool: async (name, toolInput, { signal: toolSignal }) => {
+          const denied = await this.toolRunner.checkPermission(
+            stripPrefix(name),
+            toolInput,
+            toolSignal,
+            out.emit,
+          )
+          return denied
+            ? { behavior: 'deny', message: denied }
+            : { behavior: 'allow', updatedInput: toolInput }
+        },
+        resume: this.sdkSessionId,
+        maxTurns: this.opts.maxTurns ?? 50,
+        abortController,
+      },
+    })
+
+    for await (const message of messages) {
+      if (message.type === 'system' && message.subtype === 'init') {
+        this.sdkSessionId = message.session_id
+        out.emit({
+          type: 'provider_session',
+          provider: PROVIDER_ID,
+          id: message.session_id,
+        })
+      }
+      const done = mapper.handle(message)
+      if (done) return done
+    }
+    mapper.flush()
+    return { type: 'done', reason: signal.aborted ? 'aborted' : 'completed' }
+  }
+
+  // Una de nuestras tools, envuelta como tool MCP del SDK.
+  // El permiso ya lo ha dado canUseTool: aquí solo se ejecuta (hooks incluidos).
+  private sdkTool(t: AnyTool, signal: AbortSignal, out: ToolOutput) {
+    return tool(t.name, t.description, shapeOf(t), async (args) => {
+      const result = await this.toolRunner.run(
+        { type: 'tool_use', id: newId(), name: t.name, input: args },
+        signal,
+        out,
+        { skipPermission: true },
+      )
+      return {
+        content: [{ type: 'text', text: result.content }],
+        isError: result.isError,
+      }
+    })
+  }
+
+  private addMessage(message: Message, emit: Emit) {
+    this.messages.push(message)
+    emit({ type: 'message_added', message })
+  }
+}
+
+// Traduce los mensajes del SDK a nuestros eventos y mensajes
+export class SdkMessageMapper {
+  private turn = 0
+  private pending: {
+    id: string
+    blocks: ContentBlock[]
+    usage?: Usage
+    stop?: string | null
+  } | null = null
+
+  constructor(
+    private emit: Emit,
+    private addMessage: (message: Message) => void,
+  ) {}
+
+  // Devuelve el evento `done` cuando la ejecución termina
+  handle(message: SDKMessage): DoneEvent | undefined {
+    switch (message.type) {
+      case 'stream_event': {
+        const event = message.event
+        if (event.type === 'message_start')
+          this.emit({ type: 'turn_start', turn: ++this.turn })
+        if (event.type === 'content_block_delta') {
+          if (event.delta.type === 'text_delta')
+            this.emit({ type: 'text_delta', text: event.delta.text })
+          if (event.delta.type === 'thinking_delta') {
+            this.emit({ type: 'thinking_delta', text: event.delta.thinking })
+          }
+        }
+        return undefined
+      }
+      case 'assistant': {
+        // El SDK manda el mensaje del asistente en varios trozos con el mismo id
+        if (this.pending && this.pending.id !== message.message.id) this.flush()
+        this.pending ??= { id: message.message.id, blocks: [] }
+        this.pending.blocks.push(...message.message.content.flatMap(toBlock))
+        this.pending.usage = toUsage(message.message.usage)
+        this.pending.stop = message.message.stop_reason
+        return undefined
+      }
+      case 'user': {
+        this.flush()
+        const content = message.message.content
+        const blocks: ContentBlock[] =
+          typeof content === 'string'
+            ? [{ type: 'text', text: content }]
+            : content.flatMap((block): ContentBlock[] =>
+                block.type === 'tool_result'
+                  ? [
+                      {
+                        type: 'tool_result',
+                        toolUseId: block.tool_use_id,
+                        content: resultText(block.content),
+                        isError: block.is_error ?? false,
+                      },
+                    ]
+                  : block.type === 'text'
+                    ? [{ type: 'text', text: block.text }]
+                    : [],
+              )
+        if (blocks.length)
+          this.addMessage({ id: newId(), role: 'user', content: blocks })
+        return undefined
+      }
+      case 'result': {
+        this.flush()
+        if (message.subtype === 'success')
+          return { type: 'done', reason: 'completed' }
+        if (message.subtype === 'error_max_turns')
+          return { type: 'done', reason: 'max_turns' }
+        this.emit({
+          type: 'error',
+          error: `Claude: ${message.subtype}`,
+          retryable: false,
+        })
+        return { type: 'done', reason: 'error' }
+      }
+      default:
+        return undefined
+    }
+  }
+
+  flush() {
+    if (!this.pending) return
+    const { blocks, usage, stop } = this.pending
+    this.pending = null
+    if (usage) this.emit({ type: 'usage', usage })
+    this.addMessage({ id: newId(), role: 'assistant', content: blocks })
+    const stopReason: StopReason =
+      stop === 'tool_use'
+        ? 'tool_use'
+        : stop === 'max_tokens'
+          ? 'max_tokens'
+          : 'end_turn'
+    this.emit({ type: 'turn_end', turn: this.turn, stopReason })
+  }
+}
+
+type SdkBlock = { type: string; [key: string]: unknown }
+
+function toBlock(sdkBlock: unknown): ContentBlock[] {
+  const block = sdkBlock as SdkBlock
+  if (block.type === 'text') return [{ type: 'text', text: String(block.text) }]
+  if (block.type === 'thinking') {
+    return [
+      {
+        type: 'thinking',
+        text: String(block.thinking),
+        providerData: {
+          provider: PROVIDER_ID,
+          data: { signature: block.signature },
+        },
+      },
+    ]
+  }
+  if (block.type === 'tool_use') {
+    return [
+      {
+        type: 'tool_use',
+        id: String(block.id),
+        name: stripPrefix(String(block.name)),
+        input: block.input,
+      },
+    ]
+  }
+  return []
+}
+
+function resultText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((block) =>
+        block?.type === 'text' ? block.text : `[${block?.type}]`,
+      )
+      .join('\n')
+  }
+  return ''
+}
+
+function toUsage(usage: {
+  input_tokens: number
+  output_tokens: number
+  cache_read_input_tokens?: number | null
+  cache_creation_input_tokens?: number | null
+}): Usage {
+  const cached = usage.cache_read_input_tokens ?? 0
+  return {
+    // Con caché, input_tokens es solo la parte NO cacheada: para el % de contexto hay que sumarlo todo
+    inputTokens:
+      usage.input_tokens + cached + (usage.cache_creation_input_tokens ?? 0),
+    outputTokens: usage.output_tokens,
+    cachedTokens: cached,
+  }
+}
+
+function stripPrefix(name: string): string {
+  return name.startsWith(PREFIX) ? name.slice(PREFIX.length) : name
+}
+
+// El SDK quiere el "shape" de un z.object. Las tools MCP traen JSON Schema:
+// z.fromJSONSchema lo convierte (y conserva las propiedades extra).
+function shapeOf(t: AnyTool): z.ZodRawShape {
+  const schema = t.jsonSchema
+    ? z.fromJSONSchema(t.jsonSchema as never)
+    : t.schema
+  return schema instanceof z.ZodObject ? schema.shape : {}
+}
+
+// Historial como texto (para cuando el SDK no conoce la conversación)
+export function transcript(messages: readonly Message[]): string {
+  if (messages.length === 1) return messageText(messages[0]!)
+  const lines = messages.flatMap((message) => {
+    const text = messageText(message).trim()
+    return text
+      ? [`${message.role === 'user' ? 'Usuario' : 'Asistente'}: ${text}`]
+      : []
+  })
+  return `<conversacion_anterior>\n${lines.join('\n\n')}\n</conversacion_anterior>`
+}
+````
+
+### `src/providers/index.ts` (archivo completo)
+
+````ts
+// Registro de providers: el resto del código pide un provider por su id.
+import type { Provider } from '../core/provider.ts'
+import { ClaudeSdkProvider } from './claude-sdk.ts'
+import { MockProvider } from './mock.ts'
+import { OpenAIProvider } from './openai/index.ts'
+
+export const providerIds = ['mock', 'openai', 'claude'] as const
+
+export function createProvider(id: string): Provider {
+  switch (id) {
+    case 'mock':
+      return new MockProvider(undefined, 20)
+    case 'openai':
+      return new OpenAIProvider()
+    case 'claude':
+      return new ClaudeSdkProvider()
+    default:
+      throw new Error(
+        `Provider desconocido: ${id}. Disponibles: ${providerIds.join(', ')}`,
+      )
+  }
+}
+
+// Login/logout por provider (`kyubi login openai`)
+export async function loginProvider(
+  id: string,
+  print: (text: string) => void = console.log,
+): Promise<void> {
+  switch (id) {
+    case 'openai': {
+      const { login } = await import('./openai/auth.ts')
+      return login(print)
+    }
+    case 'claude':
+      // El Agent SDK usa las credenciales de Claude Code
+      print(
+        'Claude usa el login de Claude Code. Ejecuta en la terminal: claude login',
+      )
+      return
+    default:
+      throw new Error(`El provider "${id}" no tiene login`)
+  }
+}
+````
+
+### `src/session/store.ts` (cambios)
+
+````diff
+@@ -139,6 +139,17 @@ export class SessionStore {
+     return forked
+   }
+ 
++  // Id de la sesión del lado del provider (Claude Agent SDK), si la hay en la rama activa
++  providerSession(provider: string): string | undefined {
++    const meta = this.branch().findLast(
++      (e) =>
++        e.type === 'meta' &&
++        e.key === 'provider_session' &&
++        (e.value as { provider?: string })?.provider === provider,
++    )
++    return meta?.type === 'meta' ? (meta.value as { id: string }).id : undefined
++  }
++
+   // Título: el último `meta` de tipo title (generado o puesto con /rename)
+   get title(): string | undefined {
+     const meta = this.entries.findLast(
+````
+
+### `src/providers/claude-sdk.test.ts` (nuevo)
+
+````ts
+import { expect, test } from 'bun:test'
+import { ConfigSchema } from '../core/config.ts'
+import type { AgentEventBody } from '../core/events.ts'
+import type { Message } from '../core/types.ts'
+import { Harness } from '../harness.ts'
+import {
+  ClaudeSdkAgent,
+  ClaudeSdkProvider,
+  SdkMessageMapper,
+  transcript,
+} from './claude-sdk.ts'
+
+// Mensajes con la forma de los del SDK (simplificados)
+const streamText = (text: string) => ({
+  type: 'stream_event',
+  event: {
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'text_delta', text },
+  },
+})
+const assistant = (
+  id: string,
+  content: unknown[],
+  stop: string | null = null,
+) => ({
+  type: 'assistant',
+  parent_tool_use_id: null,
+  message: {
+    id,
+    content,
+    stop_reason: stop,
+    usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100 },
+  },
+})
+
+test('traduce un turno con tool_use del SDK a nuestros eventos y mensajes', () => {
+  const events: AgentEventBody[] = []
+  const messages: Message[] = []
+  const mapper = new SdkMessageMapper(
+    (e) => events.push(e),
+    (m) => messages.push(m),
+  )
+
+  const sdk = [
+    { type: 'stream_event', event: { type: 'message_start' } },
+    streamText('Voy a '),
+    streamText('leerlo'),
+    assistant('msg_1', [{ type: 'text', text: 'Voy a leerlo' }]),
+    assistant(
+      'msg_1',
+      [
+        {
+          type: 'tool_use',
+          id: 'toolu_1',
+          name: 'mcp__kyubi__read',
+          input: { path: 'a.ts' },
+        },
+      ],
+      'tool_use',
+    ),
+    {
+      type: 'user',
+      parent_tool_use_id: null,
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_1',
+            content: [{ type: 'text', text: 'contenido' }],
+          },
+        ],
+      },
+    },
+    { type: 'stream_event', event: { type: 'message_start' } },
+    assistant('msg_2', [{ type: 'text', text: 'Listo' }], 'end_turn'),
+  ]
+  for (const message of sdk)
+    expect(mapper.handle(message as never)).toBeUndefined()
+  const done = mapper.handle({ type: 'result', subtype: 'success' } as never)
+
+  expect(done).toEqual({ type: 'done', reason: 'completed' })
+  expect(messages.map((m) => m.content)).toEqual([
+    [
+      { type: 'text', text: 'Voy a leerlo' },
+      {
+        type: 'tool_use',
+        id: 'toolu_1',
+        name: 'read',
+        input: { path: 'a.ts' },
+      }, // sin el prefijo mcp__kyubi__
+    ],
+    [
+      {
+        type: 'tool_result',
+        toolUseId: 'toolu_1',
+        content: 'contenido',
+        isError: false,
+      },
+    ],
+    [{ type: 'text', text: 'Listo' }],
+  ])
+  expect(
+    events
+      .filter((e) => e.type === 'text_delta')
+      .map((e) => e.type === 'text_delta' && e.text),
+  ).toEqual(['Voy a ', 'leerlo'])
+  // Los tokens cacheados cuentan para el contexto
+  expect(events.find((e) => e.type === 'usage')).toEqual({
+    type: 'usage',
+    usage: { inputTokens: 110, outputTokens: 5, cachedTokens: 100 },
+  })
+  expect(
+    events
+      .filter((e) => e.type === 'turn_end')
+      .map((e) => e.type === 'turn_end' && e.stopReason),
+  ).toEqual(['tool_use', 'end_turn'])
+})
+
+test('un error del SDK termina con done: error', () => {
+  const events: AgentEventBody[] = []
+  const mapper = new SdkMessageMapper(
+    (e) => events.push(e),
+    () => {},
+  )
+  expect(
+    mapper.handle({
+      type: 'result',
+      subtype: 'error_during_execution',
+    } as never),
+  ).toEqual({
+    type: 'done',
+    reason: 'error',
+  })
+  expect(events[0]).toMatchObject({ type: 'error' })
+})
+
+test('transcript resume el historial como texto', () => {
+  const messages: Message[] = [
+    { id: '1', role: 'user', content: [{ type: 'text', text: 'hola' }] },
+    {
+      id: '2',
+      role: 'assistant',
+      content: [{ type: 'text', text: 'qué tal' }],
+    },
+  ]
+  expect(transcript(messages)).toBe(
+    '<conversacion_anterior>\nUsuario: hola\n\nAsistente: qué tal\n</conversacion_anterior>',
+  )
+})
+
+test('con provider "claude" el harness usa el agente delegado', () => {
+  const h = new Harness({
+    config: ConfigSchema.parse({ provider: 'claude' }),
+    cwd: process.cwd(),
+    provider: new ClaudeSdkProvider(),
+  })
+  expect(h.agent).toBeInstanceOf(ClaudeSdkAgent)
+  expect(h.model.id).toBe('sonnet')
+})
+````
+
+## Comprueba
+
+```bash
+bun test                     # 118 tests (con mensajes del SDK simulados)
+claude login                 # si no lo has hecho ya con Claude Code
+bun src/cli.ts -p "lee package.json y dime las dependencias" --provider claude
+bun run dev                  # y prueba /model claude/sonnet en mitad de una conversación
+```
+
+## Para entender (y trampas)
+
+- **Esta parte no la he ejecutado contra Claude de verdad**, para no gastar tu suscripción. Los tests cubren la traducción con mensajes simulados y que el SDK acepta nuestras tools. Pruébalo tú y, si algo falla, `stderr: (data) => console.error(data)` en las opciones de `query` muestra lo que pasa dentro del SDK.
+- Los modelos son alias (`sonnet`, `opus`, `haiku`) que el SDK resuelve al más reciente de cada familia.
+- Lo que queda degradado: la compaction la hace el SDK por su cuenta, y tras un rewind o un fork el SDK recibe la conversación como texto en vez de su sesión.
+
+---
+
+[← Paso 24](24-worktrees.md) · [Índice](../ROADMAP.md) · [Paso 26 →](26-anthropic-api.md)

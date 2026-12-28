@@ -1,0 +1,483 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>Flujo del Agent Loop</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: cinco carriles (UI, Channel, Agent, Provider, Tools) arriba; debajo canal, mensajes y salida de la UI; código del paso al final. */
+:root {
+  --bg: #f2f4f7;
+  --panel: #ffffff;
+  --line: #d5dbe3;
+  --fg: #141a22;
+  --muted: #5b6675;
+  --c-ui: #1d6fd1;
+  --c-ch: #b4620a;
+  --c-ag: #0b7a5b;
+  --c-pr: #7a3fc4;
+  --c-tl: #b0314f;
+  --soft-ui: #e4eefb;
+  --soft-ch: #fbeedd;
+  --soft-ag: #dcf3ea;
+  --soft-pr: #eee4fa;
+  --soft-tl: #fae3e9;
+  --code-bg: #eef1f5;
+  --font-body: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f141b; --panel: #171e28; --line: #2b3646; --fg: #e6ebf2; --muted: #93a0b2;
+    --c-ui: #6aa8f5; --c-ch: #f0a04b; --c-ag: #4cc9a0; --c-pr: #b58cf0; --c-tl: #f27a96;
+    --soft-ui: #172a44; --soft-ch: #3a2812; --soft-ag: #113a2d; --soft-pr: #2a1d45; --soft-tl: #43192a;
+    --code-bg: #0c1118; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f141b; --panel: #171e28; --line: #2b3646; --fg: #e6ebf2; --muted: #93a0b2;
+  --c-ui: #6aa8f5; --c-ch: #f0a04b; --c-ag: #4cc9a0; --c-pr: #b58cf0; --c-tl: #f27a96;
+  --soft-ui: #172a44; --soft-ch: #3a2812; --soft-ag: #113a2d; --soft-pr: #2a1d45; --soft-tl: #43192a;
+  --code-bg: #0c1118; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.5;
+  padding-block: 24px 40px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.wrap { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; text-wrap: balance; }
+.sub { color: var(--muted); margin: 4px 0 0; max-width: 70ch; }
+button { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px 14px; cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button:focus-visible { outline: 2px solid var(--c-ui); outline-offset: 2px; }
+button:disabled { opacity: .4; cursor: default; }
+button.primary { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+
+.bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.bar .count { font-family: var(--font-mono); color: var(--muted); font-size: 13px; margin-left: auto; }
+.track { display: flex; gap: 3px; flex-wrap: wrap; }
+.dot { width: 14px; height: 6px; border-radius: 2px; background: var(--line); border: 0; padding: 0; }
+.dot.done { background: var(--muted); }
+.dot.now { background: var(--fg); }
+.dot.ph2 { margin-left: 8px; }
+
+.lanes { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.lane { background: var(--panel); border: 1px solid var(--line); border-top: 4px solid var(--lc); border-radius: 6px; padding: 10px 12px; opacity: .55; transition: opacity .2s, background .2s; min-width: 0; }
+.lane.on { opacity: 1; background: var(--ls); border-color: var(--lc); }
+.lane h3 { margin: 0; font-size: 13px; font-family: var(--font-mono); color: var(--lc); font-weight: 500; }
+.lane p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+.lane.on p { color: var(--fg); }
+.l-ui { --lc: var(--c-ui); --ls: var(--soft-ui); }
+.l-ch { --lc: var(--c-ch); --ls: var(--soft-ch); }
+.l-ag { --lc: var(--c-ag); --ls: var(--soft-ag); }
+.l-pr { --lc: var(--c-pr); --ls: var(--soft-pr); }
+.l-tl { --lc: var(--c-tl); --ls: var(--soft-tl); }
+
+.flow { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.phase { font-family: var(--font-mono); font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+.flow h2 { margin: 0; font-size: 18px; text-wrap: balance; }
+.arrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 13px; }
+.chip { padding: 2px 8px; border-radius: 4px; color: #fff; font-size: 12px; }
+.chip.ui { background: var(--c-ui); } .chip.ch { background: var(--c-ch); } .chip.ag { background: var(--c-ag); } .chip.pr { background: var(--c-pr); } .chip.tl { background: var(--c-tl); }
+html[data-theme="dark"] .chip, :root:not([data-theme="light"]) .chip { color: #0b0f14; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .chip { color: #fff; } }
+:root[data-theme="light"] .chip { color: #fff; }
+.arrow .lbl { background: var(--code-bg); padding: 2px 8px; border-radius: 4px; overflow-wrap: anywhere; min-width: 0; }
+.flow .desc { margin: 0; max-width: 78ch; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.card h4 { margin: 0; font-size: 12px; font-family: var(--font-mono); font-weight: 500; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+
+.chan { display: flex; flex-direction: column; gap: 10px; }
+.queue { display: flex; flex-wrap: wrap; gap: 6px; min-height: 34px; align-items: center; border: 1px dashed var(--c-ch); border-radius: 6px; padding: 6px; background: var(--soft-ch); }
+.queue .empty { color: var(--muted); font-size: 12.5px; padding-left: 4px; }
+.ev { font-family: var(--font-mono); font-size: 12px; background: var(--panel); border: 1px solid var(--c-ch); border-radius: 4px; padding: 2px 8px; }
+.state { display: flex; flex-wrap: wrap; gap: 8px; font-size: 13px; align-items: center; }
+.pill { font-family: var(--font-mono); font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); }
+.pill.sleep { border-color: var(--c-ui); color: var(--c-ui); }
+.pill.awake, .pill.busy { background: var(--c-ui); color: var(--bg); border-color: var(--c-ui); }
+.pill.done { border-color: var(--muted); color: var(--muted); }
+.note { font-size: 12.5px; color: var(--muted); margin: 0; }
+
+.msgs { display: flex; flex-direction: column; gap: 5px; max-height: 280px; overflow: auto; }
+.msg { font-family: var(--font-mono); font-size: 12px; border-left: 3px solid var(--line); padding: 3px 8px; background: var(--code-bg); border-radius: 0 4px 4px 0; overflow-wrap: anywhere; }
+.msg.user { border-color: var(--c-ui); }
+.msg.assistant { border-color: var(--c-ag); }
+.msg b { font-weight: 500; color: var(--muted); }
+.msg.new { animation: pop .4s; }
+@keyframes pop { from { background: var(--soft-ch); } }
+@media (prefers-reduced-motion: reduce) { .msg.new { animation: none; } .lane { transition: none; } }
+
+.screen { font-family: var(--font-mono); font-size: 12.5px; background: var(--code-bg); border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 3px; min-height: 120px; max-height: 280px; overflow: auto; }
+.screen .text { color: var(--fg); }
+.screen .tool { color: var(--c-tl); }
+.screen .ok { color: var(--c-ag); }
+.screen .err { color: var(--c-tl); font-weight: 500; }
+.screen .sys { color: var(--muted); }
+.todos { display: flex; flex-direction: column; gap: 2px; font-family: var(--font-mono); font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 8px; }
+.todos .done { color: var(--muted); text-decoration: line-through; }
+.todos .in_progress { color: var(--c-ch); font-weight: 500; }
+.dialog { border: 2px solid var(--c-ch); background: var(--soft-ch); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+.dialog code { font-family: var(--font-mono); font-size: 12px; }
+.dialog .btns { display: flex; gap: 6px; margin-top: 6px; }
+.dialog .btns span { font-family: var(--font-mono); font-size: 12px; border: 1px solid var(--c-ch); border-radius: 4px; padding: 1px 8px; background: var(--panel); }
+
+pre.code { margin: 0; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; background: var(--code-bg); border-radius: 6px; padding: 12px 14px; overflow-x: auto; }
+.legend { font-size: 12.5px; color: var(--muted); }
+</style>
+
+<div class="wrap">
+  <div>
+    <h1>Flujo del agent loop</h1>
+    <p class="sub">Un usuario pide un plan para añadir un script de lint, aprueba, y el harness usa tools. Avanza paso a paso y mira cómo se mueven los eventos por el Channel, qué guarda el Agent en messages y qué ve la UI.</p>
+  </div>
+
+  <div class="bar">
+    <button id="prev">← Anterior</button>
+    <button id="next" class="primary">Siguiente →</button>
+    <button id="play">▶ Auto</button>
+    <button id="reset">Reiniciar</button>
+    <div class="track" id="track" aria-hidden="true"></div>
+    <span class="count" id="count"></span>
+  </div>
+
+  <div class="lanes" id="lanes"></div>
+
+  <div class="flow">
+    <div class="phase" id="phase"></div>
+    <h2 id="title"></h2>
+    <div class="arrow" id="arrow"></div>
+    <p class="desc" id="desc"></p>
+  </div>
+
+  <div class="grid">
+    <div class="card chan">
+      <h4>Channel&lt;AgentEvent&gt;</h4>
+      <div class="note" id="pushed"></div>
+      <div class="queue" id="queue"></div>
+      <div class="state"><span>Lector (<code>for await</code>):</span><span class="pill" id="consumer"></span></div>
+      <p class="note" id="chnote"></p>
+    </div>
+    <div class="card">
+      <h4>messages (estado del Agent)</h4>
+      <div class="msgs" id="msgs"></div>
+    </div>
+    <div class="card">
+      <h4>Lo que ve la UI</h4>
+      <div id="dialog"></div>
+      <div class="screen" id="screen"></div>
+      <div class="todos" id="todos" hidden></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h4>Código de este paso</h4>
+    <pre class="code" id="code"></pre>
+  </div>
+  <p class="legend">Teclas: ← → para moverte. Los eventos entran en el Channel con <code>push</code> y la UI los saca con <code>for await</code>.</p>
+</div>
+
+<script>
+const LANES = [
+  { id: 'ui', cls: 'l-ui', name: 'UI / headless', d: 'Pinta eventos. Consume el Channel.' },
+  { id: 'ch', cls: 'l-ch', name: 'Channel', d: 'Cola asíncrona de AgentEvent.' },
+  { id: 'ag', cls: 'l-ag', name: 'Agent.loop', d: 'Orquesta turnos y guarda messages.' },
+  { id: 'pr', cls: 'l-pr', name: 'Provider', d: 'Stream de ProviderEvent del modelo.' },
+  { id: 'tl', cls: 'l-tl', name: 'Permisos + Tools', d: 'Reglas, hooks y execute().' },
+];
+const NAME = { ui: 'UI', ch: 'Channel', ag: 'Agent.loop', pr: 'Provider', tl: 'Permisos+Tools' };
+
+const EV = (s) => s;
+const STEPS = [
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'La UI llama a run()', from: 'ui', to: 'ag', lbl: 'agent.run("planea añadir un script lint")',
+    d: 'run() crea el Channel, lanza loop() sin await y devuelve el canal al instante. Por eso la UI no se queda bloqueada.',
+    code: `run(prompt: string): Channel<AgentEvent> {
+  const channel = new Channel<AgentEvent>()
+  const emit = (e) => channel.push({ ...e, agentId: this.id })
+
+  this.loop(prompt, emit)            // ← sin await
+    .catch((err) => emit({ type: "error", error: String(err) }))
+    .finally(() => channel.close())  // ← imprescindible
+
+  return channel                     // vuelve YA
+}`,
+    q: [], c: 'none', cn: 'El canal acaba de crearse. Aún no hay lector.', m: [], u: [[ 'sys', 'modo: plan' ]] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'La UI se pone a leer', from: 'ui', to: 'ch', lbl: 'for await (const ev of channel)',
+    d: 'La cola está vacía, así que el iterador guarda su resolve en waiting y la UI se duerme. No gasta CPU: espera a que alguien haga push.',
+    code: `async *[Symbol.asyncIterator]() {
+  while (true) {
+    if (this.queue.length) { yield this.queue.shift()!; continue }
+    if (this.closed) return
+    const result = await new Promise((resolve) =>
+      this.waiting.push(resolve))   // ← la UI duerme aquí
+    ...
+  }
+}`,
+    q: [], c: 'sleep', cn: 'waiting = [resolve]. Cuando llegue un push, se llama a ese resolve.', m: [], u: [] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'El loop guarda el mensaje del usuario', from: 'ag', to: 'ag', lbl: 'messages.push({ role: "user", ... })',
+    d: 'El estado de la conversación vive en messages. Cada mensaje lleva un id (lo usarán las sesiones) y se emite message_added para que otros puedan persistirlo sin acoplarse al loop.',
+    code: `const userMsg: Message = {
+  id: crypto.randomUUID(),
+  role: "user",
+  content: [{ type: "text", text: prompt }],
+}
+this.messages.push(userMsg)
+emit({ type: "message_added", message: userMsg })`,
+    q: ['message_added'], c: 'awake', cn: 'push con lector esperando: se entrega directo y la cola sigue vacía.', q2: [],
+    m: [['user', 'planea añadir un script lint']], u: [] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'Turno 1: el loop llama al provider', from: 'ag', to: 'pr', lbl: 'provider.stream({ system, messages, tools, model }, signal)',
+    d: 'En modo plan solo se ofrecen tools de lectura. El provider devuelve un AsyncIterable de ProviderEvent: aquí empieza el streaming.',
+    code: `for await (const ev of provider.stream(req, signal)) {
+  switch (ev.type) {
+    case "text_delta":  blocks.push(...); emit(ev); break
+    case "tool_use":    blocks.push(ev);   break
+    case "usage":       emit(ev);          break
+    case "done":        stopReason = ev.stopReason
+  }
+}`,
+    q: [], c: 'sleep', cn: 'La UI vuelve a dormir tras procesar el evento anterior.', m: [['user', 'planea añadir un script lint']], u: [] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'Llegan deltas de texto', from: 'pr', to: 'ch', lbl: 'text_delta "Voy a mirar el package.json"',
+    d: 'El loop traduce cada ProviderEvent a un AgentEvent y lo emite con emit(). emit hace channel.push, que despierta a la UI al momento.',
+    code: `// dentro del loop
+emit({ type: "text_delta", text: ev.text })
+// emit = (e) => channel.push({ ...e, agentId })
+
+// Channel.push
+const resolve = this.waiting.shift()
+if (resolve) resolve({ value, done: false }) // despierta al lector
+else this.queue.push(value)                   // nadie espera: encola`,
+    q: ['text_delta'], c: 'awake', cn: 'La UI estaba esperando: recibe el evento sin pasar por la cola.', qshow: false,
+    m: [['user', 'planea añadir un script lint']], u: [['text', 'Voy a mirar el package.json']] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'El modelo pide una tool', from: 'pr', to: 'ag', lbl: 'tool_use read({ path: "package.json" })',
+    d: 'El provider entrega el tool_use ya completo (él se encarga de juntar los deltas JSON). El loop lo acumula en el mensaje del asistente y avisa a la UI.',
+    code: `case "tool_use":
+  blocks.push({ type: "tool_use", id: ev.id, name: ev.name, input: ev.input })
+  break
+// al terminar el stream:
+messages.push({ id, role: "assistant", content: blocks })`,
+    q: [], c: 'sleep', cn: 'Sin eventos pendientes, la UI duerme.',
+    m: [['user', 'planea añadir un script lint']], u: [['text', 'Voy a mirar el package.json']] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'Permisos y ejecución de read', from: 'ag', to: 'tl', lbl: 'tool.readOnly → allow → execute(input, ctx)',
+    d: 'Orden fijo para cualquier tool: validar con zod, permisos, hook PreToolUse, execute, hook PostToolUse. read es readOnly, así que se permite sin preguntar. ToolRegistry.run nunca lanza: un fallo se convierte en isError.',
+    code: `const parsed = tool.schema.safeParse(input)
+if (!parsed.success) return { content: msg, isError: true }
+
+const decision = permissions.check(tool, input)  // allow | ask | deny
+if (decision === "deny") return { content: "denegado", isError: true }
+// readOnly + modo plan → allow
+
+const out = await tool.execute(parsed.data, ctx)
+return { content: truncate(out), isError: false }`,
+    q: ['tool_start'], c: 'awake', cn: 'tool_start sale hacia la UI antes de ejecutar.', qshow: false,
+    m: [['user', 'planea añadir un script lint'], ['assistant', '[text] Voy a mirar… + [tool_use read]']],
+    u: [['text', 'Voy a mirar el package.json'], ['tool', '▸ read package.json']] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'El resultado vuelve al historial', from: 'tl', to: 'ag', lbl: 'tool_result (contenido de package.json)',
+    d: 'Cada tool_use recibe siempre su tool_result, incluso si falla. Se emite tool_end y el resultado se guarda como mensaje user. Con eso empieza el turno 2.',
+    code: `emit({ type: "tool_end", id: use.id, result })
+messages.push({
+  id: crypto.randomUUID(),
+  role: "user",
+  content: [{ type: "tool_result", toolUseId: use.id, content: result.content }],
+})`,
+    q: ['tool_end'], c: 'awake', cn: 'tool_end llega a la UI.', qshow: false,
+    m: [['user', 'planea añadir un script lint'], ['assistant', '[text] Voy a mirar… + [tool_use read]'], ['user', '[tool_result] {"scripts":{"dev":…}}']],
+    u: [['text', 'Voy a mirar el package.json'], ['tool', '▸ read package.json'], ['ok', '  ✓ 24 líneas']] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'Turno 2: dos tools en paralelo', from: 'pr', to: 'tl', lbl: 'tool_use glob + tool_use grep (ambas readOnly)',
+    d: 'Las tools readOnly del mismo turno se ejecutan con Promise.all. Mientras, la UI puede estar ocupada pintando, y los eventos se acumulan en la cola del Channel. Ahí se ve para qué sirve el buffer.',
+    code: `const readOnly = uses.filter((u) => registry.get(u.name).readOnly)
+const results = await Promise.all(readOnly.map((u) => runOne(u)))
+
+// tool_start x2 se emiten casi a la vez
+// y la UI aún estaba pintando el evento anterior`,
+    q: ['tool_start glob', 'tool_start grep'], c: 'busy', cn: 'Dos eventos en cola esperando a un lector ocupado. Se conserva el orden (FIFO).', qshow: true,
+    m: [['user', 'planea añadir un script lint'], ['assistant', '[text] + [tool_use read]'], ['user', '[tool_result] package.json'], ['assistant', '[tool_use glob] [tool_use grep]']],
+    u: [['text', 'Voy a mirar el package.json'], ['tool', '▸ read package.json'], ['ok', '  ✓ 24 líneas']] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'La UI se pone al día', from: 'ch', to: 'ui', lbl: 'queue.shift() ×2 → tool_end ×2',
+    d: 'Cuando el lector vuelve a pedir, el iterador ve que queue tiene elementos y los entrega sin esperar. Ambos resultados se guardan en un solo mensaje user.',
+    code: `if (this.queue.length) { yield this.queue.shift()!; continue }`,
+    q: [], c: 'sleep', cn: 'Cola vaciada, lector otra vez en espera.',
+    m: [['user', 'planea añadir un script lint'], ['assistant', '[text] + [tool_use read]'], ['user', '[tool_result] package.json'], ['assistant', '[tool_use glob] [tool_use grep]'], ['user', '[tool_result] 31 archivos · [tool_result] sin linter']],
+    u: [['text', 'Voy a mirar el package.json'], ['tool', '▸ read package.json'], ['ok', '  ✓ 24 líneas'], ['tool', '▸ glob **/*.ts   ▸ grep eslint|biome'], ['ok', '  ✓ 31 archivos · 0 coincidencias']] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'El modelo crea la lista de tareas', from: 'ag', to: 'tl', lbl: 'todo_write({ items: [...] })',
+    d: 'todo_write es una tool normal. Su efecto es guardar el estado en la sesión y emitir un evento, y la UI lo pinta como lista.',
+    code: `// tools/todo.ts
+execute({ items }, ctx) {
+  ctx.todos.set(items)
+  ctx.emit({ type: "todos", items })
+  return "ok"
+}`,
+    q: ['todos'], c: 'awake', cn: 'Un evento de tipo todos llega a la UI.', qshow: false,
+    m: [['user', 'planea añadir un script lint'], ['…', '(read, glob, grep y sus resultados)'], ['assistant', '[tool_use todo_write]'], ['user', '[tool_result] ok']],
+    u: [['tool', '▸ glob **/*.ts   ▸ grep eslint|biome'], ['ok', '  ✓ 31 archivos · 0 coincidencias'], ['tool', '▸ todo_write']],
+    todos: [['Instalar biome', 'pending'], ['Añadir script lint', 'pending'], ['Verificar con bun run lint', 'pending']] },
+
+  { ph: 'Fase 1 · modo plan (solo lectura)', t: 'El plan termina y el canal se cierra', from: 'ag', to: 'ch', lbl: 'stopReason "end_turn", sin tool_use → done → close()',
+    d: 'El modelo responde con el plan en texto y no pide más tools, así que el loop sale. El .finally del run() cierra el canal, lo que despierta a la UI con done: true y su for await termina solo.',
+    code: `if (toolUses.length === 0) break   // sale del for de turnos
+emit({ type: "done" })
+// ...luego, en run():
+.finally(() => channel.close())
+
+// Channel.close
+this.closed = true
+for (const resolve of this.waiting) resolve({ value: undefined, done: true })`,
+    q: ['done'], c: 'done', cn: 'closed = true. El for await de la UI termina. Ninguna tool de escritura se ejecutó.', qshow: false,
+    m: [['user', 'planea añadir un script lint'], ['…', '(turnos 1 y 2)'], ['assistant', '[text] Plan: 1) instalar biome 2) script lint 3) verificar']],
+    u: [['text', 'Plan: 1) instalar biome 2) añadir script lint 3) verificar'], ['sys', '— fin del stream —']],
+    todos: [['Instalar biome', 'pending'], ['Añadir script lint', 'pending'], ['Verificar con bun run lint', 'pending']] },
+
+  { ph: 'Fase 2 · implementación (modo default)', t: 'El usuario aprueba: nueva llamada a run()', from: 'ui', to: 'ag', lbl: 'agent.run("adelante")',
+    d: 'Mismo Agent y mismo messages, así que el plan sigue en el historial. Se crea un Channel nuevo y el modo de permisos pasó a default. El plan no es una fase especial del código, solo cambian las reglas.',
+    code: `// UI
+permissions.setMode("default")
+for await (const ev of agent.run("adelante")) render(ev)`,
+    q: [], c: 'sleep', cn: 'Canal nuevo, lector esperando.',
+    m: [['user', 'planea añadir un script lint'], ['…', '(plan completo)'], ['user', 'adelante']],
+    u: [['text', 'Plan: 1) instalar biome 2) añadir script lint 3) verificar'], ['sys', 'modo: default'], ['text', '> adelante']],
+    todos: [['Instalar biome', 'pending'], ['Añadir script lint', 'pending'], ['Verificar con bun run lint', 'pending']] },
+
+  { ph: 'Fase 2 · implementación (modo default)', t: 'bash necesita permiso: el loop se pausa', from: 'ag', to: 'ch', lbl: 'permission_request { tool: "bash", respond }',
+    d: 'bash no es readOnly, así que el modo default pregunta. El loop crea una promesa con Promise.withResolvers, emite el evento con la función respond() y hace await. Mientras no haya respuesta, el loop no avanza.',
+    code: `const { promise, resolve } = Promise.withResolvers<Decision>()
+emit({
+  type: "permission_request",
+  tool: "bash",
+  input: { command: "bun add -d @biomejs/biome" },
+  respond: resolve,        // la UI llamará a esto
+})
+const decision = await promise   // ← el loop espera aquí`,
+    q: ['permission_request'], c: 'awake', cn: 'El evento lleva el respond() dentro. La UI decide, el loop espera.', qshow: false, perm: 'bun add -d @biomejs/biome',
+    m: [['user', 'planea añadir un script lint'], ['…', '(plan completo)'], ['user', 'adelante'], ['assistant', '[tool_use todo_write] [tool_use bash]']],
+    u: [['text', '> adelante'], ['tool', '▸ todo_write'], ['tool', '▸ bash: bun add -d @biomejs/biome']],
+    todos: [['Instalar biome', 'in_progress'], ['Añadir script lint', 'pending'], ['Verificar con bun run lint', 'pending']] },
+
+  { ph: 'Fase 2 · implementación (modo default)', t: 'El usuario responde y el loop continúa', from: 'ui', to: 'ag', lbl: 'respond("allow")  →  promise resuelta',
+    d: 'La UI llama a respond. La promesa se resuelve y el loop sigue en la línea siguiente. Se ejecuta el hook PreToolUse (si devuelve exit code 2, bloquea) y luego bash con timeout y kill al abortar.',
+    code: `// UI: el usuario pulsa "una vez"
+event.respond("allow")
+
+// loop, justo después del await
+if (decision !== "allow") return denied(use)
+await hooks.run("PreToolUse", use)     // exit 2 ⇒ bloquear
+const out = await tool.execute(input, ctx)
+await hooks.run("PostToolUse", use)`,
+    q: [], c: 'sleep', cn: 'La cola está vacía; la UI duerme hasta el siguiente evento.',
+    m: [['user', 'planea añadir un script lint'], ['…', '(plan completo)'], ['user', 'adelante'], ['assistant', '[tool_use todo_write] [tool_use bash]'], ['user', '[tool_result] ok · [tool_result] + @biomejs/biome@2']],
+    u: [['text', '> adelante'], ['tool', '▸ bash: bun add -d @biomejs/biome'], ['ok', '  ✓ instalado en 1,2 s']],
+    todos: [['Instalar biome', 'done'], ['Añadir script lint', 'in_progress'], ['Verificar con bun run lint', 'pending']] },
+
+  { ph: 'Fase 2 · implementación (modo default)', t: 'edit y checkpoint de archivos', from: 'ag', to: 'tl', lbl: 'edit({ path, old_string, new_string })',
+    d: 'edit pasa por la misma ruta de permisos. Usa applyFileChange, que antes de escribir guarda el contenido anterior asociado a este mensaje. Eso permitirá el rewind del código más adelante.',
+    code: `async function applyFileChange(path, newContent, ctx) {
+  const before = await Bun.file(path).text().catch(() => null)
+  ctx.recordFileChange({ path, before })   // checkpoint
+  await Bun.write(path, newContent)
+}
+// edit falla si old_string no es único → isError`,
+    q: ['permission_request'], c: 'awake', cn: 'Otro diálogo: nunca hay dos a la vez (Mutex).', qshow: false, perm: 'edit package.json  (+ "lint": "biome check")',
+    m: [['…', '(historial anterior)'], ['assistant', '[tool_use edit package.json]'], ['user', '[tool_result] editado']],
+    u: [['tool', '▸ edit package.json'], ['ok', '  ✓ 1 cambio (checkpoint guardado)']],
+    todos: [['Instalar biome', 'done'], ['Añadir script lint', 'done'], ['Verificar con bun run lint', 'in_progress']] },
+
+  { ph: 'Fase 2 · implementación (modo default)', t: 'Un error es un dato para el modelo', from: 'tl', to: 'ag', lbl: 'tool_result { isError: true } ← bun run lint (exit 1)',
+    d: 'bun run lint falla por formato. El harness no se rompe: devuelve la salida como tool_result. El modelo la lee en el siguiente turno y decide qué hacer.',
+    code: `const proc = Bun.spawn(["bash", "-c", cmd], { cwd, signal })
+const out = await new Response(proc.stdout).text()
+const code = await proc.exited
+return { content: out + \`\\nexit \${code}\`, isError: code !== 0 }`,
+    q: ['tool_end'], c: 'awake', cn: 'La UI ve el error en rojo.', qshow: false,
+    m: [['…', '(historial anterior)'], ['assistant', '[tool_use bash: bun run lint]'], ['user', '[tool_result isError] package.json: formato · exit 1']],
+    u: [['tool', '▸ bash: bun run lint'], ['err', '  ✗ package.json:4 formato incorrecto (exit 1)']],
+    todos: [['Instalar biome', 'done'], ['Añadir script lint', 'done'], ['Verificar con bun run lint', 'in_progress']] },
+
+  { ph: 'Fase 2 · implementación (modo default)', t: 'El modelo corrige y reintenta', from: 'pr', to: 'tl', lbl: 'edit (arreglar formato) → bash "bun run lint"',
+    d: 'Mismo camino otra vez: provider → tool_use → permisos → execute → tool_result. El loop no tiene lógica especial para reintentar. Es simplemente otro turno.',
+    code: `for (let turn = 0; turn < maxTurns; turn++) {
+  ... // stream, ejecutar tools, push de resultados
+  if (toolUses.length === 0) break
+}`,
+    q: ['tool_end'], c: 'awake', cn: 'Cada tool genera tool_start y tool_end.', qshow: false,
+    m: [['…', '(historial anterior)'], ['assistant', '[tool_use edit] [tool_use bash]'], ['user', '[tool_result] editado · [tool_result] 0 problemas']],
+    u: [['tool', '▸ edit package.json'], ['ok', '  ✓ 1 cambio'], ['tool', '▸ bash: bun run lint'], ['ok', '  ✓ sin problemas (exit 0)']],
+    todos: [['Instalar biome', 'done'], ['Añadir script lint', 'done'], ['Verificar con bun run lint', 'done']] },
+
+  { ph: 'Fase 2 · implementación (modo default)', t: 'Fin: sin tool_use, se cierra el canal', from: 'ag', to: 'ch', lbl: 'done → channel.close()',
+    d: 'El modelo resume el resultado sin pedir más tools. El loop sale, emite done y cierra el Channel. La UI termina su for await y vuelve a esperar el siguiente prompt del usuario.',
+    code: `// resumen de todo el ciclo
+for await (const ev of agent.run(prompt)) {   // ← lector
+  ui.render(ev)
+}
+// aquí ya terminó: el Channel se cerró`,
+    q: ['done'], c: 'done', cn: 'closed = true. Todos los tool_use tuvieron su tool_result.', qshow: false,
+    m: [['…', '(historial anterior)'], ['assistant', 'Listo: añadí el script "lint" y pasa sin errores.']],
+    u: [['text', 'Listo: añadí el script "lint" y pasa sin errores.'], ['sys', '— fin del stream —']],
+    todos: [['Instalar biome', 'done'], ['Añadir script lint', 'done'], ['Verificar con bun run lint', 'done']] },
+];
+
+const $ = (id) => document.getElementById(id);
+let i = 0, timer = null;
+
+$('lanes').innerHTML = LANES.map((l) => `<div class="lane ${l.cls}" id="lane-${l.id}"><h3>${l.name}</h3><p>${l.d}</p></div>`).join('');
+$('track').innerHTML = STEPS.map((s, n) => `<button class="dot ${s.ph.startsWith('Fase 2') && !STEPS[n-1].ph.startsWith('Fase 2') ? 'ph2' : ''}" data-n="${n}" aria-label="Paso ${n + 1}"></button>`).join('');
+$('track').addEventListener('click', (e) => { const n = e.target.dataset?.n; if (n !== undefined) go(+n); });
+
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const CONSUMER = { none: ['sin lector', 'done'], sleep: ['durmiendo (await)', 'sleep'], awake: ['recibe un evento', 'awake'], busy: ['ocupado pintando', 'busy'], done: ['terminó (done: true)', 'done'] };
+
+function render() {
+  const s = STEPS[i];
+  document.querySelectorAll('.dot').forEach((d, n) => { d.className = 'dot' + (d.classList.contains('ph2') ? ' ph2' : '') + (n < i ? ' done' : '') + (n === i ? ' now' : ''); });
+  $('count').textContent = `${i + 1} / ${STEPS.length}`;
+  LANES.forEach((l) => $('lane-' + l.id).classList.toggle('on', l.id === s.from || l.id === s.to));
+  $('phase').textContent = s.ph;
+  $('title').textContent = s.t;
+  $('arrow').innerHTML = `<span class="chip ${s.from}">${NAME[s.from]}</span><span>${s.from === s.to ? '↻' : '──▶'}</span><span class="chip ${s.to}">${NAME[s.to]}</span><span class="lbl">${esc(s.lbl)}</span>`;
+  $('desc').textContent = s.d;
+  $('code').textContent = s.code;
+
+  const direct = s.qshow !== true && s.q.length && s.c !== 'sleep';
+  $('pushed').innerHTML = direct ? `push(<span class="ev">${esc(s.q.join(', '))}</span>) entregado directo al lector` : '';
+  const queued = s.qshow === true ? s.q : (s.q2 || (s.c === 'awake' || s.c === 'done' ? [] : s.q));
+  $('queue').innerHTML = queued.length ? queued.map((e) => `<span class="ev">${esc(e)}</span>`).join('') : '<span class="empty">cola vacía</span>';
+  const [lbl, cls] = CONSUMER[s.c];
+  $('consumer').textContent = lbl; $('consumer').className = 'pill ' + cls;
+  $('chnote').textContent = s.cn;
+
+  $('msgs').innerHTML = s.m.map(([r, t], n) => `<div class="msg ${r} ${n === s.m.length - 1 ? 'new' : ''}"><b>${esc(r)}</b> ${esc(t)}</div>`).join('') || '<span class="note">vacío</span>';
+  $('screen').innerHTML = s.u.map(([k, t]) => `<div class="${k}">${esc(t)}</div>`).join('') || '<span class="sys">…</span>';
+  const sc = $('screen'); sc.scrollTop = sc.scrollHeight;
+  $('dialog').innerHTML = s.perm ? `<div class="dialog">¿Permitir <code>${esc(s.perm)}</code>?<div class="btns"><span>una vez</span><span>siempre</span><span>denegar</span></div></div>` : '';
+  const td = $('todos');
+  td.hidden = !s.todos;
+  if (s.todos) td.innerHTML = s.todos.map(([t, st]) => `<div class="${st}">${st === 'done' ? '☑' : st === 'in_progress' ? '▶' : '☐'} ${esc(t)}</div>`).join('');
+
+  $('prev').disabled = i === 0;
+  $('next').disabled = i === STEPS.length - 1;
+}
+function go(n) { i = Math.max(0, Math.min(STEPS.length - 1, n)); render(); }
+function stop() { clearInterval(timer); timer = null; $('play').textContent = '▶ Auto'; }
+$('next').onclick = () => { stop(); go(i + 1); };
+$('prev').onclick = () => { stop(); go(i - 1); };
+$('reset').onclick = () => { stop(); go(0); };
+$('play').onclick = () => {
+  if (timer) return stop();
+  $('play').textContent = '❚❚ Pausa';
+  timer = setInterval(() => { if (i >= STEPS.length - 1) return stop(); go(i + 1); }, 3500);
+};
+document.addEventListener('keydown', (e) => { if (e.key === 'ArrowRight') { stop(); go(i + 1); } if (e.key === 'ArrowLeft') { stop(); go(i - 1); } });
+render();
+</script>
+
+</body></html>
