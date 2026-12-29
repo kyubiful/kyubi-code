@@ -2,6 +2,7 @@
 // + información del entorno. Se construye una vez por sesión
 //
 // Orden pensado para la caché de prompts: lo más estable primero
+import { realpathSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { kyubiHome, projectRoot } from './paths'
 import basePrompt from './prompts/system.md' with { type: 'text' }
@@ -54,7 +55,9 @@ export async function loadInstructions(
   await add(kyubiHome(), 'global')
 
   const root = projectRoot(cwd)
-  const rel = relative(root, cwd)
+  // git devuelve la ruta real: se comparan rutas reales para que un enlace
+  // simbólico (en macOS, /var -> /private/var) no deje fuera las subcarpetas
+  const rel = relative(realpathSync(root), realpathSync(cwd))
   const dirs = [root]
   if (rel && !rel.startsWith('..')) {
     let current = root

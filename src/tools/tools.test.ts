@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ToolRegistry, type FileChange, type ToolContext } from '../core/tools'
@@ -11,7 +11,8 @@ let changes: FileChange[]
 const tools = new ToolRegistry(buildinTools())
 
 beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), 'kyubi-tools-'))
+  // Ruta real: en macOS tmpdir() es un enlace simbólico y `pwd` la resuelve
+  dir = await realpath(await mkdtemp(join(tmpdir(), 'kyubi-tools-')))
   changes = []
   ctx = {
     cwd: dir,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildSystemPrompt, loadInstructions } from './context.ts'
@@ -24,6 +24,14 @@ test('carga las instrucciones globales y del proyecto, de general a específico'
   await Bun.write(join(dir, 'pkg/KYUBI.md'), 'paquete')
   const files = await loadInstructions(join(dir, 'pkg/sub'))
   expect(files.map((f) => f.content)).toEqual(['global', 'raíz', 'paquete'])
+})
+
+test('carga las instrucciones de subcarpetas entrando por un enlace simbólico', async () => {
+  await Bun.write(join(dir, 'repo/pkg/KYUBI.md'), 'paquete')
+  Bun.spawnSync(['git', 'init', '-q'], { cwd: join(dir, 'repo') })
+  await symlink(join(dir, 'repo'), join(dir, 'enlace'))
+  const files = await loadInstructions(join(dir, 'enlace/pkg'))
+  expect(files.map((f) => f.content)).toEqual(['paquete'])
 })
 
 test('el system prompt incluye las instrucciones y el entorno', async () => {
