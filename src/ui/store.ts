@@ -20,6 +20,16 @@ export type ChatItem =
   | { kind: 'notice'; id: string; level: 'info' | 'error'; text: string }
 
 export function reduce(items: ChatItem[], event: AgentEvent): ChatItem[] {
+  // De los subagentes solo se muestran sus tools (anidadas bajo la tool `agent`)
+  // su texto no: lo que importa es el ersumen que devuelven al terminar
+  if (
+    event.parentAgentId &&
+    event.type !== 'tool_start' &&
+    event.type !== 'tool_end'
+  ) {
+    return items
+  }
+
   switch (event.type) {
     case 'message_added': {
       if (event.message.role !== 'user') return items

@@ -48,7 +48,11 @@ export async function loadInstructions(
     for (const name of INSTRUCTION_FILES) {
       const file = Bun.file(join(dir, name))
       if (await file.exists()) {
-        files.push({ path: join(dir, name), scope, content: await file.text() })
+        files.push({
+          path: join(dir, name),
+          scope,
+          content: await file.text(),
+        })
       }
     }
   }
@@ -92,7 +96,7 @@ export function gatherEnv(cwd: string): EnvInfo {
   return env
 }
 
-function formatEnv(env: EnvInfo): string {
+export function formatEnv(env: EnvInfo): string {
   const lines = [
     '# Entorno',
     '',

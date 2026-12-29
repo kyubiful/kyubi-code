@@ -23,6 +23,7 @@ export async function listSessions(cwd: string): Promise<SessionMeta[]> {
     files.map(async (file) => {
       try {
         const store = await SessionStore.open(file.path)
+        if (store.header.agent) return null // transcripciones de subagentes
         const messages = store.messages()
         const usage = store.all().findLast((e) => e.type === 'usage')
         return {
@@ -76,7 +77,7 @@ export function exportMarkdown(store: SessionStore): string {
         lines.push(
           message.role === 'user'
             ? `## Usuario\n\n${block.text}`
-            : `## Asistente\n\b${block.text}`,
+            : `## Asistente\n\n${block.text}`,
           '',
         )
       } else if (block.type === 'tool_use') {
@@ -127,6 +128,6 @@ export async function generateTitle(
 }
 
 function preview(text: string): string {
-  const line = text.replaceAll('\n', '').trim()
+  const line = text.replaceAll('\n', ' ').trim()
   return line.length > 60 ? `${line.slice(0, 59)}...` : line || '(vacía)'
 }

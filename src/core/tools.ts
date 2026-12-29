@@ -1,6 +1,6 @@
 // Qué es una tool, cómo se describe al modelo y cómo se ejecuta de forma segura
 import { z } from 'zod'
-import type { AgentEventBody } from './events'
+import type { AgentEvent, AgentEventBody } from './events'
 import type { ToolSpec } from './provider'
 import type { Question, QuestionAnswer } from './questions'
 
@@ -19,6 +19,7 @@ export interface ToolContext {
   ask?: { question(questions: Question[]): Promise<QuestionAnswer[] | null> }
   // Emitir eventos propios (tasks_updated, eventos de subagentes...)
   emit?(event: AgentEventBody): void
+  forward?(event: AgentEvent): void // Subagentes
 }
 
 export interface Tool<I> {

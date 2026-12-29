@@ -10,6 +10,7 @@ export type SessionHeader = {
   cwd: string
   createdAt: string
   parentSessionId?: string // fork o subagente
+  agent?: string // Si es la transcripción de un subagente, su tipo
 }
 
 // Cada línea siguiente es una entrada. `parentId` apunta a la entrada anterior,

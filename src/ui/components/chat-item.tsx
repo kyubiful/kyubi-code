@@ -82,9 +82,14 @@ function ToolView(props: {
       ? `${shown}\n… ${lines.length - max} líneas más (ctrl+o)`
       : shown
   }
+  // Las tools de los subagentes se pintan sangradas
+  const nested = () => props.item.agentId !== 'main'
   return (
-    <box flexDirection="column">
+    <box flexDirection="column" paddingLeft={nested() ? 2 : 0}>
       <box flexDirection="row">
+        <Show when={nested()}>
+          <text fg={theme.muted}>↳ </text>
+        </Show>
         <text fg={color()}>{icon()} </text>
         <text attributes={TextAttributes.BOLD}>{props.item.name} </text>
         <text fg={theme.muted}>
