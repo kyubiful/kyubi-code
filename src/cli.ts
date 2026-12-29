@@ -12,6 +12,7 @@ const { values, positionals } = parseArgs({
     mode: { type: 'string' },
     continue: { type: 'boolean', short: 'c' },
     resume: { type: 'string', short: 'r' },
+    worktree: { type: 'string', short: 'w' },
     'no-interactive': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
@@ -24,20 +25,28 @@ if (values.help) {
         kyubi logout <provider>
         kyubi sessions [rm <id>]
 
-  -p, --prompt <prompt>  Modo headless: ejecuta el prompt e imprime la respuesta
-      --provider <id>    Provider a usar (por defecto: el de la config)
-  -m, --model <id>       Modelo a usar
-      --mode <modo>      Modo de permisos: default, acceptEdits o plan
-  -c  --continue         Retoma la última sesión de este proyecto
-  -r  --resume <id>      Retoma una sesión concreta (vale el comienzo del id)
-      --no-interactive   No preguntar permisos (lo que haya que preguntar se deniega)
-  -h, --help             Muestra esta ayuda`)
+  -p, --prompt <prompt>   Modo headless: ejecuta el prompt e imprime la respuesta
+      --provider <id>     Provider a usar (por defecto: el de la config)
+  -m, --model <id>        Modelo a usar
+      --mode <modo>       Modo de permisos: default, acceptEdits o plan
+  -c  --continue          Retoma la última sesión de este proyecto
+  -r  --resume <id>       Retoma una sesión concreta (vale el comienzo del id)
+  -w  --worktree <nombre> Trabaja en un git worktree aislado (.kyubi/worktrees/<nombre>)
+      --no-interactive    No preguntar permisos (lo que haya que preguntar se deniega)
+  -h, --help              Muestra esta ayuda`)
   process.exit(0)
 }
 
 const resume = values.resume ?? (values.continue ? 'latest' : undefined)
 
 try {
+  if (values.worktree) {
+    // Todo lo demás usa process.cwd(): basta con movernos al worktree
+    const { createWorktree } = await import('./core/worktree')
+    const worktree = await createWorktree(process.cwd(), values.worktree)
+    process.chdir(worktree.path)
+    console.error(`Worktree: ${worktree.path} (rama ${worktree.branch})`)
+  }
   const [command, arg] = positionals
   if (command === 'login') {
     if (!arg) throw new Error('Uso: kyubi login <provider>')

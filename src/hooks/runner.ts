@@ -12,7 +12,14 @@ export class HookRunner {
     private hooks: HooksConfig,
     private cwd: string,
     private sessionId: () => string,
+    private projectDir = cwd,
   ) {}
+
+  // Los mismos hooks ejecutados en otra carpeta (el worktree de un subagente)
+  // KYUBI_PROJECT_DIR sigue apuntando al proyecto, donde están los scripts
+  at(cwd: string): HookRunner {
+    return new HookRunner(this.hooks, cwd, this.sessionId, this.projectDir)
+  }
 
   has(event: HookEventName): boolean {
     return Boolean(this.hooks[event]?.length)
@@ -62,7 +69,7 @@ export class HookRunner {
       stdin: new Blob([payload]),
       stdout: 'pipe',
       stderr: 'pipe',
-      env: { ...process.env, KYUBI_PROJECT_DIR: this.cwd },
+      env: { ...process.env, KYUBI_PROJECT_DIR: this.projectDir },
     })
     const timer = setTimeout(() => proc.kill(), hook.timeoutMs)
     try {

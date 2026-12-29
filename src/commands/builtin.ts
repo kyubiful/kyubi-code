@@ -8,6 +8,11 @@ import { checkpointsAfter, type RewindMode } from '../session/checkpoints'
 import { deleteSession, exportMarkdown, listSessions } from '../session/manager'
 import { SessionStore } from '../session/store'
 import type { Command } from './types'
+import {
+  commitWorktree,
+  currentWorktree,
+  mergeWorktree,
+} from '../core/worktree'
 
 const handled = { type: 'handled' } as const
 
@@ -315,6 +320,37 @@ export function builtinCommands(): Command[] {
                 `${icon[s.state]} ${s.name}: ${s.state === 'failed' ? s.error : `${s.toolCount} tools`}`,
             )
             .join('\n'),
+        )
+        return handled
+      },
+    },
+    {
+      name: 'worktree',
+      description:
+        'Estado del worktree actual (o /worktree merge para traer los cambios)',
+      argsHint: '[merge]',
+      source: 'builtin',
+      async run({ args, harness, print }) {
+        const worktree = currentWorktree(harness.workdir)
+        if (!worktree) {
+          print(
+            'No estás en un worktree. Arrenca con: kyubi --worktree <nombre>',
+          )
+          return handled
+        }
+        const { changed, stat } = commitWorktree(
+          worktree,
+          `kyubi: cambios de ${worktree.name}`,
+        )
+        if (args === 'merge') {
+          if (!changed) print('No hay cambios que mergear')
+          else
+            print(`Mergeado en ${worktree.root}:\n${mergeWorktree(worktree)}`)
+          return handled
+        }
+        print(
+          `Worktree ${worktree.path}\nRama ${worktree.branch}\n${changed ? stat : 'Sin cambios'}\n\n` +
+            `/worktree merge para traer los cambios; para borrarlo, al salir: git worktree remove ${worktree.path}`,
         )
         return handled
       },
