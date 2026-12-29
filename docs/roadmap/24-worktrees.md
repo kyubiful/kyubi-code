@@ -36,7 +36,7 @@ Reglas para no perder trabajo ni salirse del aislamiento:
 - **Un subagente aislado no escribe en el repo principal** con `write` ni `edit`. `bash` sí puede: esto evita despistes, no es un sandbox.
 - **Sus hooks se ejecutan en el worktree**; `KYUBI_PROJECT_DIR` sigue apuntando al proyecto.
 
-> El bundle de referencia (`step24` en adelante) no incluye estas reglas, ni `enter_worktree`, `isolation` en el frontmatter o `.worktreeinclude`. A partir de aquí habrá 20 tests más de los que indica cada paso.
+> El bundle de referencia (`step24` en adelante) no incluye estas reglas, ni `enter_worktree`, `isolation` en el frontmatter o `.worktreeinclude`. A partir de aquí habrá 21 tests más de los que indica cada paso.
 
 ## Instala
 
@@ -550,13 +550,14 @@ export type AgentToolInput = {
 //
 // Siempre cuelgan del repo principal, también si se crean desde otro worktree.
 // Lo que liste .worktreeinclude (y esté en .gitignore) se copia a cada uno nuevo
-import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import {
   appendFile,
   copyFile,
   lstat,
   mkdir,
   readlink,
+  stat,
   symlink,
 } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -688,12 +689,14 @@ function hasOwnIgnoredFiles({ path, main }: Worktree): boolean {
 
 function sameFile(a: string, b: string): boolean {
   try {
-    const [left, right] = [lstatSync(a), lstatSync(b)]
-    if (left.isSymbolicLink() && right.isSymbolicLink())
-      return readlinkSync(a) === readlinkSync(b)
-    return (
-      left.isFile() && right.isFile() && readFileSync(a).equals(readFileSync(b))
-    )
+    if (lstatSync(a).isSymbolicLink())
+      return (
+        lstatSync(b).isSymbolicLink() &&
+        (readlinkSync(a) === readlinkSync(b) ||
+          realpathSync(a) === realpathSync(b))
+      )
+    // `b` puede ser un enlace: de él se copió el contenido
+    return statSync(b).isFile() && readFileSync(a).equals(readFileSync(b))
   } catch {
     return false
   }
@@ -734,13 +737,22 @@ async function copyIncluded(main: string, path: string) {
     // Solo si el worktree también lo ignora: si no, acabaría en un commit
     if (git(path, ['check-ignore', '-q', '--', file]).code !== 0) continue
     const source = join(main, file)
-    const info = await lstat(source)
+    const dest = join(path, file)
+    // Sigue los enlaces. Uno roto no se copia
+    const info = await stat(source).catch(() => null)
+    if (!info) continue
+    const isLink = (await lstat(source)).isSymbolicLink()
     // Un repo anidado aparece como carpeta: no se copia
-    if (info.isDirectory()) continue
-    await mkdir(dirname(join(path, file)), { recursive: true })
-    if (info.isSymbolicLink())
-      await symlink(await readlink(source), join(path, file))
-    else await copyFile(source, join(path, file))
+    if (info.isDirectory() && !isLink) continue
+    await mkdir(dirname(dest), { recursive: true })
+    // De un archivo se copia el contenido. Un enlace a carpeta se recrea,
+    // con ruta absoluta si apunta fuera del repo
+    if (!info.isDirectory()) await copyFile(source, dest)
+    else {
+      const target = await readlink(source)
+      const full = resolve(dirname(source), target)
+      await symlink(full.startsWith(`${main}/`) ? target : full, dest)
+    }
   }
 }
 
@@ -1220,6 +1232,17 @@ test('.worktreeinclude admite enlaces simbólicos a directorios', async () => {
   expect(removeWorktree(worktree)).toBe(true)
 })
 
+test('.worktreeinclude: un enlace relativo a un archivo no queda roto', async () => {
+  await Bun.write(join(dir, '.gitignore'), '.env\n.env.dev\n')
+  git('commit', '-q', '-am', 'ignora .env.dev')
+  await Bun.write(join(dir, '.env.dev'), 'CLAVE=1')
+  await symlink('.env.dev', join(dir, '.env'))
+  await Bun.write(join(dir, '.worktreeinclude'), '.env\n')
+  const worktree = await createWorktree(dir, 'enlace')
+  expect(await Bun.file(join(worktree.path, '.env')).text()).toBe('CLAVE=1')
+  expect(removeWorktree(worktree)).toBe(true)
+})
+
 test('un worktree creado desde otro mergea en él', async () => {
   const parent = await createWorktree(dir, 'parent')
   const child = await createWorktree(parent.path, 'child')
@@ -1306,7 +1329,7 @@ test('/worktree con un argumento desconocido no hace commit', async () => {
 ## Comprueba
 
 ```bash
-bun test     # 134 tests: aislamiento de subagentes en worktrees, sin perder cambios
+bun test     # 135 tests: aislamiento de subagentes en worktrees, sin perder cambios
 bun src/cli.ts -w experimento
 ```
 
