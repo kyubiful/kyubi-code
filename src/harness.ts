@@ -2,6 +2,8 @@
 // usan la TUI y el modo headless. Si algo se puede hacer desde la TUI, se hace
 // llamando a un métido de aquí, así que también funciona en headless
 
+import { agentTool, builtinAgents, loadAgents } from './agents/index'
+import type { AgentDefinition, AgentToolInput } from './agents/types'
 import { builtinCommands } from './commands/builtin'
 import { loadCustomCommands } from './commands/custom'
 import { CommandRegistry, parseCommand } from './commands/index'
@@ -14,12 +16,14 @@ import {
   type Config,
   type ConfigInput,
 } from './core/config'
-import { buildSystemPrompt } from './core/context'
+import { buildSystemPrompt, formatEnv, gatherEnv } from './core/context'
+import { Mutex } from './core/mutex'
+import { matchesRule, parseRule } from './core/permissions'
 import type { AgentEvent, AgentEventBody } from './core/events'
 import { Permissions, type PermissionMode } from './core/permissions'
 import { findModel, type ModelInfo, type Provider } from './core/provider'
 import { TaskStore } from './core/tasks'
-import { ToolRegistry, errorMessage } from './core/tools'
+import { ToolRegistry, errorMessage, type ToolContext } from './core/tools'
 import { messageText, newId, type Message, type Usage } from './core/types'
 import { UsageTracker } from './core/usage'
 import { HookRunner } from './hooks/runner'
@@ -53,6 +57,7 @@ export type HarnessOptions = {
   interactive?: boolean // false: nadie puede responder a las preguntas de permisos
   commands?: Command[] // comandos .md del usuario y del proyecto
   skills?: SkillMeta[]
+  agents?: AgentDefinition[] // subagentes por defecto, los integrados
   session?: SessionStore // sesión retomada. Si no, se crea una nueva
 }
 
@@ -80,6 +85,8 @@ export class Harness {
   agent: Agent
   session: SessionStore
   private lastMessageId: string | null = null
+  // Un único diálogo a la vez, aunque pregunten varios subagentes en paralelo
+  private dialogs = new Mutex()
   private titlePending: Promise<void> | null = null
 
   // Carga la configuración y crea el harness (lo que usan la CLI y la TUI)
@@ -89,6 +96,7 @@ export class Harness {
     const system = await buildSystemPrompt(cwd)
     const commands = await loadCustomCommands(cwd)
     const skills = await loadSkills(cwd)
+    const agents = await loadAgents(cwd)
     await cleanupSessions(cwd, config.sessions.retentionDays)
     let session: SessionStore | undefined
     if (opts.resume === 'latest') {
@@ -103,6 +111,7 @@ export class Harness {
       system,
       commands,
       skills,
+      agents,
       session,
     })
     await harness.connectMcp()
@@ -181,6 +190,71 @@ export class Harness {
     this.session = opts.session ?? SessionStore.create(this.cwd)
     this.tasks.tasks = this.session.tasks()
     this.agent = this.createAgent(this.session.messages())
+
+    const agents = opts.agents ?? builtinAgents
+    if (agents.length) {
+      this.tools.register(
+        agentTool(agents, (definition, input, ctx) =>
+          this.runSubagent(definition, input, ctx),
+        ),
+      )
+    }
+  }
+
+  // Ejecuta un subagente: contexto limpio, sus propias tools y su propia sesión.
+  // Sus eventos se reenvían al agente padre (con parentAgentId) para que la UI los vea
+  private async runSubagent(
+    definition: AgentDefinition,
+    input: AgentToolInput,
+    ctx: ToolContext,
+  ): Promise<string> {
+    // Sin la tool `agent`: así un subagente no puede lanzar otros (recursividad infinita)
+    const allowed = definition.tools?.map(parseRule)
+    const tools = this.tools.filter(
+      (tool) =>
+        tool.name !== 'agent' &&
+        (!allowed || allowed.some((rule) => matchesRule(rule, tool.name))),
+    )
+
+    const session = SessionStore.create(this.cwd, {
+      parentSessionId: this.session.id,
+      agent: definition.name,
+    })
+
+    session.append({ type: 'meta', key: 'title', value: input.description })
+
+    const agent = new Agent({
+      provider: this.provider,
+      model: definition.model
+        ? findModel(this.provider, definition.model).id
+        : this.model.id,
+      tools,
+      system: `${definition.systemPrompt}\n\n${formatEnv(gatherEnv(this.cwd))}`,
+      cwd: this.cwd,
+      agentId: `${definition.name}-${newId().slice(0, 6)}`,
+      parentAgentId: ctx.agentId,
+      sessionId: session.id,
+      permissions: this.permissions,
+      hooks: this.hooks,
+      dialogs: this.dialogs,
+    })
+
+    let turns = 0
+    for await (const event of agent.run(input.prompt, ctx.signal)) {
+      ctx.fordward?.(event)
+      if (event.type === 'message_added')
+        session.append({ type: 'message', message: event.message })
+      if (event.type === 'turn_start') turns = event.turn
+    }
+    await session.flush()
+
+    const last = agent.messages.findLast(
+      (message) => message.role === 'assistant',
+    )
+
+    const answer = last ? messageText(last).trim() : ''
+    if (ctx.signal.aborted) return `${answer}\n\n[subagente cancelado]`.trim()
+    return `${answer || '(el subagente no devolvió texto)'}\n\n[subagente ${definition.name}: ${turns} turno/s, transcripción ${session.id.slice(0, 8)}]`
   }
 
   // Copia la conversación a una sesión nueva y sigue en ella
@@ -235,6 +309,7 @@ export class Harness {
       sessionId: this.session.id,
       permissions: this.permissions,
       hooks: this.hooks,
+      dialogs: this.dialogs,
       reminder: () => this.tasks.reminder(),
       maybeCompact: (messages, lastUsage, signal) =>
         this.maybeCompact(messages, lastUsage, signal),

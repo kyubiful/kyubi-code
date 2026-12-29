@@ -23,6 +23,7 @@ export async function listSessions(cwd: string): Promise<SessionMeta[]> {
     files.map(async (file) => {
       try {
         const store = await SessionStore.open(file.path)
+        if (store.header.agent) return null // transcripciones de subagentes
         const messages = store.messages()
         const usage = store.all().findLast((e) => e.type === 'usage')
         return {

@@ -32,6 +32,7 @@ export type AgentOptions = {
   // (ej. el recordatorio de tareas abiertas)
   reminder?: () => string | undefined
   hooks?: HookRunner
+  dialogs?: Mutex // Los subagentes comparten el del agente principal
   // Antes de cada llamada al modelo: si devuelve algo, el historial se sustituye por
   // la versión compactada. Lo decide el harness, que conoce la config
   maybeCompact?: (
@@ -65,18 +66,22 @@ export class Agent implements AgentRunner {
   messages: Message[]
   // Mesnajes que el usuario escribe mientras el agente trabaja
   private queued: string[] = []
-  // Un solo diálogo con el usuario a la vez
-  private dialogs = new Mutex()
+  // Un solo diálogo con el usuario a la vez compartido con los subagentes
+  private dialogs: Mutex
+  // Canal del run() en curso: los subagentes reenvían sus eventos por aquí
+  private channel: Channel<AgentEvent> | undefined
   // Uso del último turno: decide si hay que compactar
   private lastUsage: Usage | undefined
 
   constructor(private opts: AgentOptions) {
     this.id = opts.agentId ?? 'main'
     this.messages = opts.messages ?? []
+    this.dialogs = opts.dialogs ?? new Mutex()
   }
 
   run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent> {
     const channel = new Channel<AgentEvent>()
+    this.channel = channel
     const emit: Emit = (event) =>
       channel.push({
         ...event,
@@ -351,6 +356,8 @@ export class Agent implements AgentRunner {
       signal,
       agentId: this.id,
       emit,
+      // Reenvía tal cual los eventos de otro agente (los del subagente)
+      fordward: (event) => this.channel?.push(event),
       // Los cambios de archivos viajan como eventos: así llegan a la sesión en orden
       recordFileChange: (change) => emit({ type: 'file_changed', change }),
       ask: interactive

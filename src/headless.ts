@@ -31,19 +31,23 @@ export async function runHeadless(opts: HeadlessOptions): Promise<void> {
 
   let ok = true
   for await (const ev of harness.submit(opts.prompt, controller.signal)) {
+    // Los eventos de los subagentes se muestran sangrados y sin su texto
+    const subAgent = Boolean(ev.parentAgentId)
     switch (ev.type) {
       case 'text_delta':
-        process.stdout.write(ev.text)
+        if (!subAgent) process.stdout.write(ev.text)
         break
       case 'turn_end':
-        process.stdout.write('\n')
+        if (!subAgent) process.stdout.write('\n')
         break
       case 'tool_start':
-        console.error(`-> ${ev.name} ${JSON.stringify(ev.input)}`)
+        console.error(
+          `${subAgent ? '  ↳ ' : '→ '}${ev.name} ${JSON.stringify(ev.input)}`,
+        )
         break
       case 'tool_end':
         console.error(
-          `${ev.isError ? '✗' : '✓'} ${ev.name} (${ev.durationMs}ms)`,
+          `${subAgent ? '    ' : ''}${ev.isError ? '✗' : '✓'} ${ev.name} (${ev.durationMs}ms)`,
         )
         break
       case 'permission_request':
@@ -68,6 +72,7 @@ export async function runHeadless(opts: HeadlessOptions): Promise<void> {
         console.error(`${ev.retryable ? 'Reintentando' : 'Error'}: ${ev.error}`)
         break
       case 'done':
+        if (subAgent) break
         ok = ev.reason === 'completed'
         if (!ok) console.error(`(terminando: ${ev.reason})`)
         break
