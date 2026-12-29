@@ -12,6 +12,7 @@ import {
   commitWorktree,
   currentWorktree,
   mergeWorktree,
+  worktreeStatus,
 } from '../core/worktree'
 
 const handled = { type: 'handled' } as const
@@ -342,19 +343,19 @@ export function builtinCommands(): Command[] {
           print('Uso: /worktree [merge]')
           return handled
         }
-        const { changed, stat } = commitWorktree(
-          worktree,
-          `kyubi: cambios de ${worktree.name}`,
-        )
         if (args === 'merge') {
+          const { changed } = commitWorktree(
+            worktree,
+            `kyubi: cambios de ${worktree.name}`,
+          )
           if (!changed) print('No hay cambios que mergear')
           else
             print(`Mergeado en ${worktree.root}:\n${mergeWorktree(worktree)}`)
           return handled
         }
         print(
-          `Worktree ${worktree.path}\nRama ${worktree.branch}\n${changed ? stat : 'Sin cambios'}\n\n` +
-            `/worktree merge para traer los cambios; para borrarlo, al salir: git worktree remove ${worktree.path}`,
+          `Worktree ${worktree.path}\nRama ${worktree.branch}\n${worktreeStatus(worktree)}\n\n` +
+            `/worktree merge para hacer commit y traer los cambios; para borrarlo, al salir: git worktree remove ${worktree.path}`,
         )
         return handled
       },

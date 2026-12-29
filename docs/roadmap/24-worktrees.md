@@ -36,7 +36,7 @@ Reglas para no perder trabajo ni salirse del aislamiento:
 - **Un subagente aislado no escribe en el repo principal** con `write` ni `edit`. `bash` sí puede: esto evita despistes, no es un sandbox.
 - **Sus hooks se ejecutan en el worktree**; `KYUBI_PROJECT_DIR` sigue apuntando al proyecto.
 
-> El bundle de referencia (`step24` en adelante) no incluye estas reglas, ni `enter_worktree`, `isolation` en el frontmatter o `.worktreeinclude`. A partir de aquí habrá 21 tests más de los que indica cada paso.
+> El bundle de referencia (`step24` en adelante) no incluye estas reglas, ni `enter_worktree`, `isolation` en el frontmatter o `.worktreeinclude`. A partir de aquí habrá 22 tests más de los que indica cada paso.
 
 ## Instala
 
@@ -350,6 +350,7 @@ export type AgentToolInput = {
 +  commitWorktree,
 +  currentWorktree,
 +  mergeWorktree,
++  worktreeStatus,
 +} from '../core/worktree.ts'
  import type { PermissionMode } from '../core/permissions.ts'
  import { messageText } from '../core/types.ts'
@@ -376,19 +377,19 @@ export type AgentToolInput = {
 +          print('Uso: /worktree [merge]')
 +          return handled
 +        }
-+        const { changed, stat } = commitWorktree(
-+          worktree,
-+          `kyubi: cambios de ${worktree.name}`,
-+        )
 +        if (args === 'merge') {
++          const { changed } = commitWorktree(
++            worktree,
++            `kyubi: cambios de ${worktree.name}`,
++          )
 +          if (!changed) print('No hay cambios que mergear')
 +          else
 +            print(`Mergeado en ${worktree.root}:\n${mergeWorktree(worktree)}`)
 +          return handled
 +        }
 +        print(
-+          `Worktree ${worktree.path}\nRama ${worktree.branch}\n${changed ? stat : 'Sin cambios'}\n\n` +
-+            `/worktree merge para traer los cambios; para borrarlo, al salir: git worktree remove ${worktree.path}`,
++          `Worktree ${worktree.path}\nRama ${worktree.branch}\n${worktreeStatus(worktree)}\n\n` +
++            `/worktree merge para hacer commit y traer los cambios; para borrarlo, al salir: git worktree remove ${worktree.path}`,
 +        )
 +        return handled
 +      },
@@ -550,7 +551,14 @@ export type AgentToolInput = {
 //
 // Siempre cuelgan del repo principal, también si se crean desde otro worktree.
 // Lo que liste .worktreeinclude (y esté en .gitignore) se copia a cada uno nuevo
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from 'node:fs'
 import {
   appendFile,
   copyFile,
@@ -655,6 +663,26 @@ export function commitWorktree(
   }
   const changed = run(['rev-parse', 'HEAD']) !== worktree.base
   return { changed, stat: run(['diff', '--stat', `${worktree.base}..HEAD`]) }
+}
+
+// Lo que hay en el worktree, sin tocar nada: commits propios y cambios pendientes
+export function worktreeStatus({ path, base }: Worktree): string {
+  const run = (args: string[]) => {
+    const result = git(path, args)
+    if (result.code !== 0)
+      throw new Error(`git falló en ${path}\n${result.err || result.out}`)
+    return result.out
+  }
+  const committed = run(['diff', '--stat', `${base}..HEAD`])
+  const pending = run(['status', '--short', '--untracked-files=all'])
+  return (
+    [
+      committed && `Commiteado:\n${committed}`,
+      pending && `Sin commitear:\n${pending}`,
+    ]
+      .filter(Boolean)
+      .join('\n') || 'Sin cambios'
+  )
 }
 
 // Borra el worktree y su rama. Devuelve false si lo conserva: git no protege
@@ -780,7 +808,7 @@ function git(cwd: string, args: string[]) {
   })
   return {
     code: result.exitCode,
-    out: result.stdout.toString().trim(),
+    out: result.stdout.toString().trimEnd(),
     err: result.stderr.toString().trim(),
   }
 }
@@ -1311,6 +1339,25 @@ test('/worktree con un argumento desconocido no hace commit', async () => {
     }).stdout.toString(),
   ).toContain('nuevo.txt')
 })
+
+test('/worktree muestra los cambios sin hacer commit', async () => {
+  const worktree = await createWorktree(dir, 'estado')
+  await Bun.write(join(worktree.path, 'app.txt'), 'cambiado\n')
+  await Bun.write(join(worktree.path, 'nuevo.txt'), 'pendiente')
+  const run = (...args: string[]) =>
+    Bun.spawnSync(['git', ...args], { cwd: worktree.path }).stdout.toString()
+  const head = run('rev-parse', 'HEAD')
+  const h = harness(worktree.path)
+  const events = await Array.fromAsync(
+    h.submit('/worktree', new AbortController().signal),
+  )
+  await h.flush()
+
+  expect(JSON.stringify(events)).toContain(' M app.txt')
+  expect(JSON.stringify(events)).toContain('?? nuevo.txt')
+  expect(run('rev-parse', 'HEAD')).toBe(head)
+  expect(run('status', '--porcelain')).toContain('nuevo.txt')
+})
 ````
 
 ### `src/ui/app.test.tsx` (cambios)
@@ -1329,7 +1376,7 @@ test('/worktree con un argumento desconocido no hace commit', async () => {
 ## Comprueba
 
 ```bash
-bun test     # 135 tests: aislamiento de subagentes en worktrees, sin perder cambios
+bun test     # 136 tests: aislamiento de subagentes en worktrees, sin perder cambios
 bun src/cli.ts -w experimento
 ```
 

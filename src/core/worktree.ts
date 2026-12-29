@@ -130,6 +130,26 @@ export function commitWorktree(
   return { changed, stat: run(['diff', '--stat', `${worktree.base}..HEAD`]) }
 }
 
+// Lo que hay en el worktree, sin tocar nada: commits propios y cambios pendientes
+export function worktreeStatus({ path, base }: Worktree): string {
+  const run = (args: string[]) => {
+    const result = git(path, args)
+    if (result.code !== 0)
+      throw new Error(`git falló en ${path}\n${result.err || result.out}`)
+    return result.out
+  }
+  const committed = run(['diff', '--stat', `${base}..HEAD`])
+  const pending = run(['status', '--short', '--untracked-files=all'])
+  return (
+    [
+      committed && `Commiteado:\n${committed}`,
+      pending && `Sin commitear:\n${pending}`,
+    ]
+      .filter(Boolean)
+      .join('\n') || 'Sin cambios'
+  )
+}
+
 // Borra el worktree y su rama. Devuelve false si lo conserva: git no protege
 // los archivos ignorados, así que se miran aquí
 export function removeWorktree(worktree: Worktree): boolean {
@@ -254,7 +274,7 @@ function git(cwd: string, args: string[]) {
 
   return {
     code: result.exitCode,
-    out: result.stdout.toString().trim(),
+    out: result.stdout.toString().trimEnd(),
     err: result.stderr.toString().trim(),
   }
 }

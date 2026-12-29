@@ -147,3 +147,22 @@ test('/worktree con un argumento desconocido no hace commit', async () => {
     }).stdout.toString(),
   ).toContain('nuevo.txt')
 })
+
+test('/worktree muestra los cambios sin hacer commit', async () => {
+  const worktree = await createWorktree(dir, 'estado')
+  await Bun.write(join(worktree.path, 'app.txt'), 'cambiado\n')
+  await Bun.write(join(worktree.path, 'nuevo.txt'), 'pendiente')
+  const run = (...args: string[]) =>
+    Bun.spawnSync(['git', ...args], { cwd: worktree.path }).stdout.toString()
+  const head = run('rev-parse', 'HEAD')
+  const h = harness(worktree.path)
+  const events = await Array.fromAsync(
+    h.submit('/worktree', new AbortController().signal),
+  )
+  await h.flush()
+
+  expect(JSON.stringify(events)).toContain(' M app.txt')
+  expect(JSON.stringify(events)).toContain('?? nuevo.txt')
+  expect(run('rev-parse', 'HEAD')).toBe(head)
+  expect(run('status', '--porcelain')).toContain('nuevo.txt')
+})
