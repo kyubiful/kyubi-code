@@ -41,7 +41,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  import { Channel } from './core/channel.ts'
  import {
    configPaths,
-@@ -32,6 +32,10 @@ import { messageText, newId, type Message, type Usage } from './core/types.ts'
+@@ -34,6 +34,10 @@ import { messageText, newId, type Message, type Usage } from './core/types.ts'
  import { UsageTracker } from './core/usage.ts'
  import { HookRunner } from './hooks/runner.ts'
  import { McpManager } from './mcp/manager.ts'
@@ -52,7 +52,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  import { createProvider } from './providers/index.ts'
  import {
    loadSkills,
-@@ -65,6 +69,19 @@ export type HarnessOptions = {
+@@ -68,6 +72,21 @@ export type HarnessOptions = {
    session?: SessionStore // sesión retomada; si no, se crea una nueva
  }
  
@@ -66,13 +66,15 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +  sdkSessionId?: string
 +  agentId?: string
 +  parentAgentId?: string
++  hooks?: HookRunner // los de un worktree
++  protectedRoot?: string
 +  main: boolean // agente principal (los subagentes no tienen recordatorios ni compaction)
 +}
 +
  export type CreateOptions = {
    cwd: string
    overrides?: ConfigInput // flags de la CLI
-@@ -86,7 +103,7 @@ export class Harness {
+@@ -89,7 +108,7 @@ export class Harness {
    // Cambian con /model, /clear y /resume
    provider: Provider
    model: ModelInfo
@@ -80,8 +82,8 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +  agent: AgentRunner
    session: SessionStore
    private lastMessageId: string | null = null
-   // Un único diálogo a la vez, aunque pregunten varios subagentes en paralelo
-@@ -193,7 +210,10 @@ export class Harness {
+   // Worktree en el que se ha entrado durante la conversación
+@@ -198,7 +217,10 @@ export class Harness {
      ])
      this.session = opts.session ?? SessionStore.create(this.cwd)
      this.tasks.tasks = this.session.tasks()
@@ -91,9 +93,27 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +      this.session.providerSession(CLAUDE_ID),
 +    )
  
-     const agents = opts.agents ?? builtinAgents
-     if (agents.length) {
-@@ -232,8 +252,7 @@ export class Harness {
+     for (const tool of worktreeTools(
+       (name) => this.enterWorktree(name),
+@@ -232,7 +254,7 @@ export class Harness {
+     }
+     this.worktree = await createWorktree(this.cwd, name)
+     const { path, branch, main } = this.worktree
+-    this.agent.moveTo(path, main, this.hooksFor(path))
++    this.agent.moveTo?.(path, main, this.hooksFor(path))
+     return `Ahora trabajas en ${path} (rama ${branch}). Usa rutas relativas o de esta carpeta.`
+   }
+ 
+@@ -245,7 +267,7 @@ export class Harness {
+       `kyubi: cambios de ${worktree.name}`,
+     )
+     this.worktree = undefined
+-    this.agent.moveTo(this.cwd, undefined, this.hooks)
++    this.agent.moveTo?.(this.cwd, undefined, this.hooks)
+     if (!changed) {
+       removeWorktree(worktree)
+       return `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
+@@ -281,8 +303,7 @@ export class Harness {
      })
      session.append({ type: 'meta', key: 'title', value: input.description })
  
@@ -103,18 +123,21 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
        model: definition.model
          ? findModel(this.provider, definition.model).id
          : this.model.id,
-@@ -243,9 +262,7 @@ export class Harness {
+@@ -292,12 +313,11 @@ export class Harness {
        agentId: `${definition.name}-${newId().slice(0, 6)}`,
        parentAgentId: ctx.agentId,
        sessionId: session.id,
 -      permissions: this.permissions,
--      hooks: this.hooks,
+       // En un worktree, los hooks actúan sobre él y las tools no pueden
+       // escribir en el repo principal
+       hooks: this.hooksFor(cwd),
+       protectedRoot: worktree?.main ?? ctx.protectedRoot,
 -      dialogs: this.dialogs,
 +      main: false,
      })
  
      let turns = 0
-@@ -276,21 +293,41 @@ export class Harness {
+@@ -332,22 +352,43 @@ export class Harness {
      return `${answer || '(el subagente no devolvió texto)'}\n\n[subagente ${definition.name}: ${turns} turno/s, transcripción ${session.id.slice(0, 8)}]`
    }
  
@@ -127,9 +150,16 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
        model: this.model.id,
        tools: this.tools,
        system: this.system,
-       cwd: this.cwd,
+       cwd: this.workdir,
        sessionId: this.session.id,
-+      messages,
+-      permissions: this.permissions,
+       hooks: this.hooksFor(this.workdir),
+       protectedRoot: this.worktree?.main,
+-      dialogs: this.dialogs,
+-      reminder: () => this.tasks.reminder(),
+-      maybeCompact: (messages, lastUsage, signal) =>
+-        this.maybeCompact(messages, lastUsage, signal),
+       messages,
 +      sdkSessionId,
 +      main: true,
 +    })
@@ -138,13 +168,9 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +  // Crea el agente adecuado para el provider: nuestro loop o el delegado de Claude
 +  private newRunner(opts: RunnerOptions): AgentRunner {
 +    const shared = {
-       permissions: this.permissions,
-       hooks: this.hooks,
-       dialogs: this.dialogs,
--      reminder: () => this.tasks.reminder(),
--      maybeCompact: (messages, lastUsage, signal) =>
--        this.maybeCompact(messages, lastUsage, signal),
--      messages,
++      permissions: this.permissions,
++      hooks: opts.hooks ?? this.hooks,
++      dialogs: this.dialogs,
 +    }
 +    if (this.provider.id === CLAUDE_ID) {
 +      // El SDK hace su propia compaction: no le pasamos maybeCompact
@@ -163,7 +189,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      })
    }
  
-@@ -334,7 +371,10 @@ export class Harness {
+@@ -392,7 +433,10 @@ export class Harness {
      this.session = session
      this.tasks.tasks = session.tasks()
      this.usage.reset()
@@ -175,7 +201,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
    }
  
    // Copia la conversación a una sesión nueva y sigue en ella
-@@ -461,6 +501,13 @@ export class Harness {
+@@ -519,6 +563,13 @@ export class Harness {
        case 'tasks_updated':
          this.session.append({ type: 'tasks', tasks: event.tasks })
          break
@@ -235,6 +261,7 @@ export type AgentOptions = {
   // (p.ej. el recordatorio de tareas abiertas)
   reminder?: () => string | undefined
   hooks?: HookRunner // paso 20
+  protectedRoot?: string // repo principal: no se escribe en él desde un worktree
   dialogs?: Mutex // los subagentes comparten el del agente principal (paso 23)
   // Antes de cada llamada al modelo: si devuelve algo, el historial se sustituye por
   // la versión compactada (paso 19). Lo decide el harness, que conoce la config.
@@ -255,6 +282,7 @@ export type Compacted = {
 // Lo que la UI y los subagentes necesitan de un agente. En el paso 25 lo
 // implementa también el agente delegado de Claude.
 export interface AgentRunner {
+  moveTo?(cwd: string, protectedRoot?: string, hooks?: HookRunner): void // solo los que usan nuestras tools
   run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent>
   enqueue(text: string): void
   readonly messages: Message[]
@@ -283,6 +311,7 @@ export class Agent implements AgentRunner {
       dialogs: opts.dialogs ?? new Mutex(),
       permissions: opts.permissions,
       hooks: opts.hooks,
+      protectedRoot: opts.protectedRoot,
     })
   }
 
@@ -305,6 +334,13 @@ export class Agent implements AgentRunner {
       .finally(() => channel.close())
 
     return channel
+  }
+
+  // Cambia la carpeta de trabajo en mitad de la conversación (worktrees).
+  // Vale desde la siguiente tool
+  moveTo(cwd: string, protectedRoot?: string, hooks?: HookRunner): void {
+    this.toolRunner.moveTo(cwd, protectedRoot, hooks)
+    Object.assign(this.opts, { cwd })
   }
 
   // Añade un mensaje del usuario que se entregará al modelo al final del turno actual
@@ -555,6 +591,7 @@ export type ToolRunnerOptions = {
   dialogs: Mutex // un solo diálogo con el usuario a la vez
   permissions?: Permissions // sin permisos (tests), todo se permite
   hooks?: HookRunner
+  protectedRoot?: string // paso 24
 }
 
 // Cómo emite eventos el agente que usa el runner
@@ -565,6 +602,11 @@ export type ToolOutput = {
 
 export class ToolRunner {
   constructor(private opts: ToolRunnerOptions) {}
+
+  // Cambia la carpeta de trabajo (worktrees). Vale desde la siguiente tool
+  moveTo(cwd: string, protectedRoot?: string, hooks?: HookRunner): void {
+    Object.assign(this.opts, { cwd, protectedRoot, hooks })
+  }
 
   get tools(): ToolRegistry {
     return this.opts.tools
@@ -715,6 +757,7 @@ export class ToolRunner {
     const interactive = this.opts.permissions?.interactive ?? true
     return {
       cwd: this.opts.cwd,
+      protectedRoot: this.opts.protectedRoot,
       signal,
       agentId: this.opts.agentId,
       emit: out.emit,
@@ -908,6 +951,7 @@ export type ClaudeSdkAgentOptions = {
   tools: ToolRegistry
   permissions?: Permissions
   hooks?: HookRunner
+  protectedRoot?: string // paso 24
   dialogs?: Mutex
   agentId?: string
   parentAgentId?: string
@@ -934,7 +978,12 @@ export class ClaudeSdkAgent implements AgentRunner {
       dialogs: opts.dialogs ?? new Mutex(),
       permissions: opts.permissions,
       hooks: opts.hooks,
+      protectedRoot: opts.protectedRoot,
     })
+  }
+
+  moveTo(cwd: string, protectedRoot?: string, hooks?: HookRunner): void {
+    this.toolRunner.moveTo(cwd, protectedRoot, hooks)
   }
 
   enqueue(text: string): void {
