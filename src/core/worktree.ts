@@ -5,7 +5,15 @@
 //
 // Siempre cuelgan del repo principal, también si se crean desde otro worktree.
 // Lo que liste .worktreeinclude (y esté en .gitignore) se copia a cada uno nuevo
-import { appendFile, copyFile, mkdir } from 'node:fs/promises'
+import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs'
+import {
+  appendFile,
+  copyFile,
+  lstat,
+  mkdir,
+  readlink,
+  symlink,
+} from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { projectRoot } from './paths'
 
@@ -42,17 +50,43 @@ export async function createWorktree(
   if (await Bun.file(join(path, '.git')).exists()) {
     // Ya existía (ej: `kyubi --worktree x` por segunda vez): se reutiliza
     // La base es el ancestro común: así sus commits sin mergear cuentan como cambios
-    return { name, path, branch, base: mergeBase(path, root), root, main }
+    const creator = creatorOf(path, branch, main)
+    return {
+      name,
+      path,
+      branch,
+      base: baseFrom(path, creator, main),
+      root: creator,
+      main,
+    }
   }
 
   const base = git(root, ['rev-parse', 'HEAD'])
   if (base.code !== 0)
     throw new Error('El repositorio necesita al menos un commit')
 
-  const add = git(root, ['worktree', 'add', '-b', branch, path, 'HEAD'])
+  // La rama puede seguir ahí si el worktree se borró a mano: se recupera
+  const exists =
+    git(root, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`]).code ===
+    0
+  const add = git(
+    root,
+    exists
+      ? ['worktree', 'add', path, branch]
+      : ['worktree', 'add', '-b', branch, path, 'HEAD'],
+  )
   if (add.code !== 0) throw new Error(`git worktree add falló: ${add.err}`)
+  // Se recuerda desde dónde se creó: ahí se mergea
+  git(root, ['config', rootKey(branch), root])
   await copyIncluded(main, path)
-  return { name, path, branch, base: base.out, root, main }
+  return {
+    name,
+    path,
+    branch,
+    base: exists ? mergeBase(path, root) : base.out,
+    root,
+    main,
+  }
 }
 
 // Hace commit de lo pendiente y dice si la rama tiene commits nuevos respecto a la base.
@@ -71,7 +105,7 @@ export function commitWorktree(
     return result.out
   }
   // Porcelain es la salida de `git status` en formato fácil de parsear: si hay algo, devuelve líneas
-  if (run(['status', '--porcelain'])) {
+  if (run(['status', '--porcelain', '--untracked-files=all'])) {
     run(['add', '-A'])
     run([
       '-c',
@@ -88,15 +122,55 @@ export function commitWorktree(
   return { changed, stat: run(['diff', '--stat', `${worktree.base}..HEAD`]) }
 }
 
-export function removeWorktree(worktree: Worktree): void {
-  const removed = git(worktree.root, ['worktree', 'remove', worktree.path])
-  if (removed.code === 0) {
-    git(worktree.root, ['branch', '-D', worktree.branch])
+// Borra el worktree y su rama. Devuelve false si lo conserva: git no protege
+// los archivos ignorados, así que se miran aquí
+export function removeWorktree(worktree: Worktree): boolean {
+  if (hasOwnIgnoredFiles(worktree)) return false
+  const cwd = existsSync(worktree.root) ? worktree.root : worktree.main
+  if (git(cwd, ['worktree', 'remove', worktree.path]).code !== 0) return false
+  // -d y no -D: nunca se pierden commits sin mergear
+  git(cwd, ['branch', '-d', worktree.branch])
+  return true
+}
+
+// ¿Hay archivos ignorados que se perderían? Las copias sin tocar no cuentan
+function hasOwnIgnoredFiles({ path, main }: Worktree): boolean {
+  const status = git(path, [
+    'status',
+    '--porcelain',
+    '--ignored',
+    '--untracked-files=all',
+    '-z',
+  ])
+  if (status.code !== 0) return true
+  return status.out
+    .split('\0')
+    .filter((entry) => entry.startsWith('!! '))
+    .some(
+      (entry) =>
+        !sameFile(join(path, entry.slice(3)), join(main, entry.slice(3))),
+    )
+}
+
+function sameFile(a: string, b: string): boolean {
+  try {
+    const [left, right] = [lstatSync(a), lstatSync(b)]
+    if (left.isSymbolicLink() && right.isSymbolicLink())
+      return readlinkSync(a) === readlinkSync(b)
+    return (
+      left.isFile() && right.isFile() && readFileSync(a).equals(readFileSync(b))
+    )
+  } catch {
+    return false
   }
 }
 
-// Mergea la rama del worktree en la rama actual del repo principal
+// Mergea la rama del worktree en la rama del checkout desde el que se creó
 export function mergeWorktree(worktree: Worktree): string {
+  if (!existsSync(worktree.root))
+    throw new Error(
+      `Ya no existe ${worktree.root}, donde se creó. Mergea ${worktree.branch} a mano`,
+    )
   const result = git(worktree.root, ['merge', '--no-edit', worktree.branch])
   if (result.code !== 0)
     throw new Error(`git merge falló:\n${result.err}\n${result.out}`)
@@ -125,8 +199,14 @@ async function copyIncluded(main: string, path: string) {
     if (file.startsWith('.kyubi/worktrees/')) continue
     // Solo si el worktree también lo ignora: si no, acabaría en un commit
     if (git(path, ['check-ignore', '-q', '--', file]).code !== 0) continue
+    const source = join(main, file)
+    const info = await lstat(source)
+    // Un repo anidado aparece como carpeta: no se copia
+    if (info.isDirectory()) continue
     await mkdir(dirname(join(path, file)), { recursive: true })
-    await copyFile(join(main, file), join(path, file))
+    if (info.isSymbolicLink())
+      await symlink(await readlink(source), join(path, file))
+    else await copyFile(source, join(path, file))
   }
 }
 
@@ -165,9 +245,22 @@ export function currentWorktree(cwd: string): Worktree | null {
   const path = projectRoot(cwd)
   const match = /^(.*)\/\.kyubi\/worktrees\/([^/]+)$/.exec(path)
   if (!match) return null
-  const [, root, name] = match as unknown as [string, string, string]
-  const base = mergeBase(path, root)
-  return { name, path, branch: `worktree-${name}`, base, root, main: root }
+  const [, main, name] = match as unknown as [string, string, string]
+  const branch = `worktree-${name}`
+  const root = creatorOf(path, branch, main)
+  const base = baseFrom(path, root, main)
+  return { name, path, branch, base, root, main }
+}
+
+const rootKey = (branch: string) => `branch.${branch}.kyubiroot`
+
+// El checkout desde el que se creó el worktree
+function creatorOf(path: string, branch: string, main: string): string {
+  return git(path, ['config', '--get', rootKey(branch)]).out || main
+}
+
+function baseFrom(path: string, root: string, main: string): string {
+  return mergeBase(path, existsSync(root) ? root : main)
 }
 
 function mergeBase(path: string, root: string): string {

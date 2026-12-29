@@ -338,6 +338,10 @@ export function builtinCommands(): Command[] {
           )
           return handled
         }
+        if (args && args !== 'merge') {
+          print('Uso: /worktree [merge]')
+          return handled
+        }
         const { changed, stat } = commitWorktree(
           worktree,
           `kyubi: cambios de ${worktree.name}`,

@@ -55,6 +55,9 @@ export async function loadAgents(cwd: string): Promise<AgentDefinition[]> {
     for (const file of await readMarkdownDir(dir)) {
       const { data, body } = file.frontmatter
       const name = String(data.name ?? file.name)
+      // Un valor mal escrito no puede dejar al agente sin aislar en silencio
+      if (data.isolation && data.isolation !== 'worktree')
+        throw new Error(`Agente ${name}: isolation solo admite "worktree"`)
       agents.set(name, {
         name,
         description: String(data.description ?? ''),

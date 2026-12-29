@@ -248,8 +248,9 @@ export class Harness {
     this.worktree = undefined
     this.agent.moveTo(this.cwd, undefined, this.hooks)
     if (!changed) {
-      removeWorktree(worktree)
-      return `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
+      return removeWorktree(worktree)
+        ? `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
+        : `De vuelta en ${this.cwd}. Sin cambios que commitear, pero ${worktree.path} tiene archivos ignorados: se conserva.`
     }
     return `De vuelta en ${this.cwd}. Los cambios siguen en la rama ${worktree.branch}:\n${stat}\nPara traerlos: git merge ${worktree.branch}`
   }
@@ -326,8 +327,9 @@ export class Harness {
         )
         if (changed) {
           answer += `\n\nLos cambios están en la rama ${worktree.branch} (worktree ${worktree.path}):\n${stat}\nPara traerlos: git merge ${worktree.branch}`
-        } else {
-          removeWorktree(worktree) // sin cambios: no hace falta conservarlo
+        } else if (!removeWorktree(worktree)) {
+          // Sin cambios se borra, salvo que tenga archivos ignorados propios
+          answer += `\n\nEl worktree se conserva en ${worktree.path}: tiene archivos ignorados.`
         }
       } catch (error) {
         answer += `\n\nNo se pudo hacer commit, el worktree se conserva en ${worktree.path}.\n${errorMessage(error)}`
@@ -341,7 +343,14 @@ export class Harness {
   // Copia la conversación a una sesión nueva y sigue en ella
   fork(): void {
     const title = this.session.title
+    // Es la misma conversación: sigue en el worktree en el que estaba
+    const worktree = this.worktree
     this.loadSession(this.session.fork())
+    if (worktree) {
+      this.worktree = worktree
+      const { path, main } = worktree
+      this.agent.moveTo?.(path, main, this.hooksFor(path))
+    }
     if (title) this.rename(`${title} (fork)`)
   }
 

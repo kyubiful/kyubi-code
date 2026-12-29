@@ -40,7 +40,7 @@ if (values.help) {
 const resume = values.resume ?? (values.continue ? 'latest' : undefined)
 
 try {
-  if (values.worktree) {
+  if (values.worktree !== undefined) {
     // Todo lo demás usa process.cwd(): basta con movernos al worktree
     const { createWorktree } = await import('./core/worktree')
     const worktree = await createWorktree(process.cwd(), values.worktree)
