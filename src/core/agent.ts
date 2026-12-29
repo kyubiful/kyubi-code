@@ -375,7 +375,7 @@ export class Agent implements AgentRunner {
     const last = this.messages.at(-1)
     if (!reminder || last?.role !== 'user') return this.messages
     return [
-      ...this.messages.slice(0, 1),
+      ...this.messages.slice(0, -1),
       { ...last, content: [...last.content, { type: 'text', text: reminder }] },
     ]
   }
