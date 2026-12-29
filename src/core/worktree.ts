@@ -5,13 +5,21 @@
 //
 // Siempre cuelgan del repo principal, también si se crean desde otro worktree.
 // Lo que liste .worktreeinclude (y esté en .gitignore) se copia a cada uno nuevo
-import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from 'node:fs'
 import {
   appendFile,
   copyFile,
   lstat,
   mkdir,
   readlink,
+  stat,
   symlink,
 } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -154,12 +162,14 @@ function hasOwnIgnoredFiles({ path, main }: Worktree): boolean {
 
 function sameFile(a: string, b: string): boolean {
   try {
-    const [left, right] = [lstatSync(a), lstatSync(b)]
-    if (left.isSymbolicLink() && right.isSymbolicLink())
-      return readlinkSync(a) === readlinkSync(b)
-    return (
-      left.isFile() && right.isFile() && readFileSync(a).equals(readFileSync(b))
-    )
+    if (lstatSync(a).isSymbolicLink())
+      return (
+        lstatSync(b).isSymbolicLink() &&
+        (readlinkSync(a) === readlinkSync(b) ||
+          realpathSync(a) === realpathSync(b))
+      )
+    // `b` puede ser un enlace: de él se copió el contenido
+    return statSync(b).isFile() && readFileSync(a).equals(readFileSync(b))
   } catch {
     return false
   }
@@ -200,13 +210,22 @@ async function copyIncluded(main: string, path: string) {
     // Solo si el worktree también lo ignora: si no, acabaría en un commit
     if (git(path, ['check-ignore', '-q', '--', file]).code !== 0) continue
     const source = join(main, file)
-    const info = await lstat(source)
+    const dest = join(path, file)
+    // Sigue los enlaces. Uno roto no se copia
+    const info = await stat(source).catch(() => null)
+    if (!info) continue
+    const isLink = (await lstat(source)).isSymbolicLink()
     // Un repo anidado aparece como carpeta: no se copia
-    if (info.isDirectory()) continue
-    await mkdir(dirname(join(path, file)), { recursive: true })
-    if (info.isSymbolicLink())
-      await symlink(await readlink(source), join(path, file))
-    else await copyFile(source, join(path, file))
+    if (info.isDirectory() && !isLink) continue
+    await mkdir(dirname(dest), { recursive: true })
+    // De un archivo se copia el contenido. Un enlace a carpeta se recrea,
+    // con ruta absoluta si apunta fuera del repo
+    if (!info.isDirectory()) await copyFile(source, dest)
+    else {
+      const target = await readlink(source)
+      const full = resolve(dirname(source), target)
+      await symlink(full.startsWith(`${main}/`) ? target : full, dest)
+    }
   }
 }
 

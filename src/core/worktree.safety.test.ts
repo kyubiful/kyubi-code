@@ -68,6 +68,17 @@ test('.worktreeinclude admite enlaces simbólicos a directorios', async () => {
   expect(removeWorktree(worktree)).toBe(true)
 })
 
+test('.worktreeinclude: un enlace relativo a un archivo no queda roto', async () => {
+  await Bun.write(join(dir, '.gitignore'), '.env\n.env.dev\n')
+  git('commit', '-q', '-am', 'ignora .env.dev')
+  await Bun.write(join(dir, '.env.dev'), 'CLAVE=1')
+  await symlink('.env.dev', join(dir, '.env'))
+  await Bun.write(join(dir, '.worktreeinclude'), '.env\n')
+  const worktree = await createWorktree(dir, 'enlace')
+  expect(await Bun.file(join(worktree.path, '.env')).text()).toBe('CLAVE=1')
+  expect(removeWorktree(worktree)).toBe(true)
+})
+
 test('un worktree creado desde otro mergea en él', async () => {
   const parent = await createWorktree(dir, 'parent')
   const child = await createWorktree(parent.path, 'child')
