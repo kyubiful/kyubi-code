@@ -111,9 +111,9 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 -    this.agent.moveTo(this.cwd, undefined, this.hooks)
 +    this.agent.moveTo?.(this.cwd, undefined, this.hooks)
      if (!changed) {
-       removeWorktree(worktree)
-       return `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
-@@ -281,8 +303,7 @@ export class Harness {
+       return removeWorktree(worktree)
+         ? `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
+@@ -282,8 +304,7 @@ export class Harness {
      })
      session.append({ type: 'meta', key: 'title', value: input.description })
  
@@ -123,7 +123,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
        model: definition.model
          ? findModel(this.provider, definition.model).id
          : this.model.id,
-@@ -292,12 +313,11 @@ export class Harness {
+@@ -293,12 +314,11 @@ export class Harness {
        agentId: `${definition.name}-${newId().slice(0, 6)}`,
        parentAgentId: ctx.agentId,
        sessionId: session.id,
@@ -137,7 +137,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      })
  
      let turns = 0
-@@ -332,22 +352,43 @@ export class Harness {
+@@ -334,22 +354,43 @@ export class Harness {
      return `${answer || '(el subagente no devolvió texto)'}\n\n[subagente ${definition.name}: ${turns} turno/s, transcripción ${session.id.slice(0, 8)}]`
    }
  
@@ -189,7 +189,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      })
    }
  
-@@ -392,7 +433,10 @@ export class Harness {
+@@ -394,7 +435,10 @@ export class Harness {
      this.session = session
      this.tasks.tasks = session.tasks()
      this.usage.reset()
@@ -201,7 +201,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
    }
  
    // Copia la conversación a una sesión nueva y sigue en ella
-@@ -519,6 +563,13 @@ export class Harness {
+@@ -528,6 +572,13 @@ export class Harness {
        case 'tasks_updated':
          this.session.append({ type: 'tasks', tasks: event.tasks })
          break

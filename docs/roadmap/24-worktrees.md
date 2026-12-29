@@ -11,7 +11,7 @@ Un git worktree es una copia de trabajo extra del mismo repo, en su propia rama.
 - **`kyubi --worktree <nombre>`** (`-w`): todo el harness usa `process.cwd()`, así que basta con moverse al worktree antes de arrancar. `/worktree` muestra los cambios y `/worktree merge` los trae a tu rama.
 - **Subagentes aislados**: `agent({ ..., isolation: 'worktree' })` crea un worktree para ese subagente. Con `isolation: worktree` en el frontmatter de su `.md`, ese subagente se aísla siempre. Al terminar, kyubi hace commit de sus cambios y le dice al agente principal cómo traerlos (`git merge worktree-agent-...`). Si no ha cambiado nada, borra el worktree.
 
-- **En la conversación**: si pides "trabaja en un worktree", el modelo usa `enter_worktree({ name })` y desde la siguiente tool trabaja ahí; `exit_worktree` vuelve a tu carpeta. Al salir, los cambios se quedan commiteados en su rama (sin cambios, se borra). `/clear` y `/resume` también vuelven a tu carpeta.
+- **En la conversación**: si pides "trabaja en un worktree", el modelo usa `enter_worktree({ name })` y desde la siguiente tool trabaja ahí; `exit_worktree` vuelve a tu carpeta. `/fork` sigue en el worktree, porque es la misma conversación. Al salir, los cambios se quedan commiteados en su rama (sin cambios, se borra). `/clear` y `/resume` también vuelven a tu carpeta.
 
 **Por defecto no hay worktree**: el agente edita tus archivos directamente. Las descripciones de `enter_worktree` e `isolation` le dicen al modelo que solo los use si se lo pides; es una instrucción, no un bloqueo, y `enter_worktree` además pasa por permisos. **Nunca se mergea solo.**
 
@@ -28,14 +28,15 @@ KYUBI.md
 
 La copia se hace al crear el worktree. Lo que cambie dentro (p.ej. un "permitir siempre") no vuelve a tu repo y se pierde al borrarlo.
 
-Cuatro reglas para no perder trabajo ni salirse del aislamiento:
+Reglas para no perder trabajo ni salirse del aislamiento:
 
-- **Nunca se borra con cambios.** Si el commit falla (p.ej. un hook `pre-commit`), el worktree se conserva y se avisa. El borrado no usa `--force`.
+- **Nunca se borra con cambios.** Si el commit falla (p.ej. un hook `pre-commit`), el worktree se conserva y se avisa. El borrado no usa `--force`, y la rama se borra con `-d`.
+- **Los archivos ignorados también cuentan.** `git worktree remove` los borraría sin avisar, así que el worktree se conserva si tiene alguno que no sea una copia sin tocar del repo principal (p.ej. un `node_modules` propio).
 - **El nombre se valida**: solo letras, números, `-` y `_`, para que no salga de `.kyubi/worktrees`.
 - **Un subagente aislado no escribe en el repo principal** con `write` ni `edit`. `bash` sí puede: esto evita despistes, no es un sandbox.
 - **Sus hooks se ejecutan en el worktree**; `KYUBI_PROJECT_DIR` sigue apuntando al proyecto.
 
-> El bundle de referencia (`step24` en adelante) no incluye estas reglas, ni `enter_worktree`, `isolation` en el frontmatter o `.worktreeinclude`. A partir de aquí habrá 10 tests más de los que indica cada paso.
+> El bundle de referencia (`step24` en adelante) no incluye estas reglas, ni `enter_worktree`, `isolation` en el frontmatter o `.worktreeinclude`. A partir de aquí habrá 20 tests más de los que indica cada paso.
 
 ## Instala
 
@@ -68,7 +69,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  const resume = values.resume ?? (values.continue ? 'latest' : undefined)
  
  try {
-+  if (values.worktree) {
++  if (values.worktree !== undefined) {
 +    // Todo lo demás usa process.cwd(): basta con movernos al worktree
 +    const { createWorktree } = await import('./core/worktree.ts')
 +    const worktree = await createWorktree(process.cwd(), values.worktree)
@@ -128,7 +129,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      const agents = opts.agents ?? builtinAgents
      if (agents.length) {
        this.tools.register(
-@@ -200,6 +217,42 @@ export class Harness {
+@@ -200,6 +217,43 @@ export class Harness {
      }
    }
  
@@ -162,8 +163,9 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +    this.worktree = undefined
 +    this.agent.moveTo(this.cwd, undefined, this.hooks)
 +    if (!changed) {
-+      removeWorktree(worktree)
-+      return `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
++      return removeWorktree(worktree)
++        ? `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
++        : `De vuelta en ${this.cwd}. Sin cambios que commitear, pero ${worktree.path} tiene archivos ignorados: se conserva.`
 +    }
 +    return `De vuelta en ${this.cwd}. Los cambios siguen en la rama ${worktree.branch}:\n${stat}\nPara traerlos: git merge ${worktree.branch}`
 +  }
@@ -171,7 +173,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
    // Ejecuta un subagente: contexto limpio, sus propias tools y su propia sesión.
    // Sus eventos se reenvían al agente padre (con parentAgentId) para que la UI los vea.
    private async runSubagent(
-@@ -211,9 +264,17 @@ export class Harness {
+@@ -211,9 +265,17 @@ export class Harness {
      const allowed = definition.tools?.map(parseRule)
      const tools = this.tools.filter(
        (tool) =>
@@ -190,7 +192,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      const session = SessionStore.create(this.cwd, {
        parentSessionId: this.session.id,
        agent: definition.name,
-@@ -226,13 +287,16 @@ export class Harness {
+@@ -226,13 +288,16 @@ export class Harness {
          ? findModel(this.provider, definition.model).id
          : this.model.id,
        tools,
@@ -210,7 +212,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
        dialogs: this.dialogs,
      })
  
-@@ -248,7 +312,22 @@ export class Harness {
+@@ -248,7 +313,23 @@ export class Harness {
      const last = agent.messages.findLast(
        (message) => message.role === 'assistant',
      )
@@ -224,8 +226,9 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +        )
 +        if (changed) {
 +          answer += `\n\nLos cambios están en la rama ${worktree.branch} (worktree ${worktree.path}):\n${stat}\nPara traerlos: git merge ${worktree.branch}`
-+        } else {
-+          removeWorktree(worktree) // sin cambios: no hace falta conservarlo
++        } else if (!removeWorktree(worktree)) {
++          // Sin cambios se borra, salvo que tenga archivos ignorados propios
++          answer += `\n\nEl worktree se conserva en ${worktree.path}: tiene archivos ignorados.`
 +        }
 +      } catch (error) {
 +        answer += `\n\nNo se pudo hacer commit, el worktree se conserva en ${worktree.path}.\n${errorMessage(error)}`
@@ -234,7 +237,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      if (ctx.signal.aborted) return `${answer}\n\n[subagente cancelado]`.trim()
      return `${answer || '(el subagente no devolvió texto)'}\n\n[subagente ${definition.name}: ${turns} turno/s, transcripción ${session.id.slice(0, 8)}]`
    }
-@@ -259,10 +338,11 @@ export class Harness {
+@@ -259,10 +340,11 @@ export class Harness {
        model: this.model.id,
        tools: this.tools,
        system: this.system,
@@ -248,7 +251,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
        dialogs: this.dialogs,
        reminder: () => this.tasks.reminder(),
        maybeCompact: (messages, lastUsage, signal) =>
-@@ -308,6 +388,7 @@ export class Harness {
+@@ -308,6 +390,7 @@ export class Harness {
  
    // Cambia a otra sesión (nueva o retomada)
    loadSession(session: SessionStore): void {
@@ -256,6 +259,21 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      this.session = session
      this.tasks.tasks = session.tasks()
      this.usage.reset()
+@@ -317,7 +400,14 @@ export class Harness {
+   // Copia la conversación a una sesión nueva y sigue en ella
+   fork(): void {
+     const title = this.session.title
++    // Es la misma conversación: sigue en el worktree en el que estaba
++    const worktree = this.worktree
+     this.loadSession(this.session.fork())
++    if (worktree) {
++      this.worktree = worktree
++      const { path, main } = worktree
++      this.agent.moveTo?.(path, main, this.hooksFor(path))
++    }
+     if (title) this.rename(`${title} (fork)`)
+   }
+ 
 ````
 
 ### `src/agents/index.ts` (cambios)
@@ -269,7 +287,16 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  //   ---
  //   Eres un revisor de código...
  import { join } from 'node:path'
-@@ -56,6 +57,7 @@ export async function loadAgents(cwd: string): Promise<AgentDefinition[]> {
+@@ -50,12 +51,16 @@ export async function loadAgents(cwd: string): Promise<AgentDefinition[]> {
+     for (const file of await readMarkdownDir(dir)) {
+       const { data, body } = file.frontmatter
+       const name = String(data.name ?? file.name)
++      // Un valor mal escrito no puede dejar al agente sin aislar en silencio
++      if (data.isolation && data.isolation !== 'worktree')
++        throw new Error(`Agente ${name}: isolation solo admite "worktree"`)
+       agents.set(name, {
+         name,
+         description: String(data.description ?? ''),
          tools: parseTools(data.tools),
          model: data.model ? String(data.model) : undefined,
          systemPrompt: body.trim(),
@@ -277,7 +304,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
          source,
        })
      }
-@@ -98,6 +100,12 @@ ${list}`,
+@@ -98,6 +103,12 @@ ${list}`,
        prompt: z
          .string()
          .describe('La tarea completa, con todo el contexto necesario'),
@@ -327,7 +354,7 @@ export type AgentToolInput = {
  import type { PermissionMode } from '../core/permissions.ts'
  import { messageText } from '../core/types.ts'
  import { providerIds } from '../providers/index.ts'
-@@ -322,6 +327,37 @@ export function builtinCommands(): Command[] {
+@@ -322,6 +327,41 @@ export function builtinCommands(): Command[] {
          return handled
        },
      },
@@ -343,6 +370,10 @@ export type AgentToolInput = {
 +          print(
 +            'No estás en un worktree. Arranca con: kyubi --worktree <nombre>',
 +          )
++          return handled
++        }
++        if (args && args !== 'merge') {
++          print('Uso: /worktree [merge]')
 +          return handled
 +        }
 +        const { changed, stat } = commitWorktree(
@@ -519,7 +550,15 @@ export type AgentToolInput = {
 //
 // Siempre cuelgan del repo principal, también si se crean desde otro worktree.
 // Lo que liste .worktreeinclude (y esté en .gitignore) se copia a cada uno nuevo
-import { appendFile, copyFile, mkdir } from 'node:fs/promises'
+import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs'
+import {
+  appendFile,
+  copyFile,
+  lstat,
+  mkdir,
+  readlink,
+  symlink,
+} from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { projectRoot } from './paths.ts'
 
@@ -559,10 +598,29 @@ export async function createWorktree(
   const base = git(root, ['rev-parse', 'HEAD'])
   if (base.code !== 0)
     throw new Error('El repositorio necesita al menos un commit')
-  const add = git(root, ['worktree', 'add', '-b', branch, path, 'HEAD'])
+
+  // La rama puede seguir ahí si el worktree se borró a mano: se recupera
+  const exists =
+    git(root, ['rev-parse', '-q', '--verify', `refs/heads/${branch}`]).code ===
+    0
+  const add = git(
+    root,
+    exists
+      ? ['worktree', 'add', path, branch]
+      : ['worktree', 'add', '-b', branch, path, 'HEAD'],
+  )
   if (add.code !== 0) throw new Error(`git worktree add falló: ${add.err}`)
+  // Se recuerda desde dónde se creó: ahí se mergea
+  git(root, ['config', rootKey(branch), root])
   await copyIncluded(main, path)
-  return { name, path, branch, base: base.out, root, main }
+  return {
+    name,
+    path,
+    branch,
+    base: exists ? mergeBase(path, root) : base.out,
+    root,
+    main,
+  }
 }
 
 // Hace commit de lo pendiente y dice si la rama tiene commits nuevos respecto a la base.
@@ -581,7 +639,7 @@ export function commitWorktree(
     }
     return result.out
   }
-  if (run(['status', '--porcelain'])) {
+  if (run(['status', '--porcelain', '--untracked-files=all'])) {
     run(['add', '-A'])
     run([
       '-c',
@@ -598,15 +656,55 @@ export function commitWorktree(
   return { changed, stat: run(['diff', '--stat', `${worktree.base}..HEAD`]) }
 }
 
-export function removeWorktree(worktree: Worktree): void {
-  const removed = git(worktree.root, ['worktree', 'remove', worktree.path])
-  if (removed.code === 0) {
-    git(worktree.root, ['branch', '-D', worktree.branch])
+// Borra el worktree y su rama. Devuelve false si lo conserva: git no protege
+// los archivos ignorados, así que se miran aquí
+export function removeWorktree(worktree: Worktree): boolean {
+  if (hasOwnIgnoredFiles(worktree)) return false
+  const cwd = existsSync(worktree.root) ? worktree.root : worktree.main
+  if (git(cwd, ['worktree', 'remove', worktree.path]).code !== 0) return false
+  // -d y no -D: nunca se pierden commits sin mergear
+  git(cwd, ['branch', '-d', worktree.branch])
+  return true
+}
+
+// ¿Hay archivos ignorados que se perderían? Las copias sin tocar no cuentan
+function hasOwnIgnoredFiles({ path, main }: Worktree): boolean {
+  const status = git(path, [
+    'status',
+    '--porcelain',
+    '--ignored',
+    '--untracked-files=all',
+    '-z',
+  ])
+  if (status.code !== 0) return true
+  return status.out
+    .split('\0')
+    .filter((entry) => entry.startsWith('!! '))
+    .some(
+      (entry) =>
+        !sameFile(join(path, entry.slice(3)), join(main, entry.slice(3))),
+    )
+}
+
+function sameFile(a: string, b: string): boolean {
+  try {
+    const [left, right] = [lstatSync(a), lstatSync(b)]
+    if (left.isSymbolicLink() && right.isSymbolicLink())
+      return readlinkSync(a) === readlinkSync(b)
+    return (
+      left.isFile() && right.isFile() && readFileSync(a).equals(readFileSync(b))
+    )
+  } catch {
+    return false
   }
 }
 
-// Mergea la rama del worktree en la rama actual del repo principal
+// Mergea la rama del worktree en la rama del checkout desde el que se creó
 export function mergeWorktree(worktree: Worktree): string {
+  if (!existsSync(worktree.root))
+    throw new Error(
+      `Ya no existe ${worktree.root}, donde se creó. Mergea ${worktree.branch} a mano`,
+    )
   const result = git(worktree.root, ['merge', '--no-edit', worktree.branch])
   if (result.code !== 0)
     throw new Error(`git merge falló:\n${result.out}\n${result.err}`)
@@ -635,8 +733,14 @@ async function copyIncluded(main: string, path: string) {
     if (file.startsWith('.kyubi/worktrees/')) continue
     // Solo si el worktree también lo ignora: si no, acabaría en un commit
     if (git(path, ['check-ignore', '-q', '--', file]).code !== 0) continue
+    const source = join(main, file)
+    const info = await lstat(source)
+    // Un repo anidado aparece como carpeta: no se copia
+    if (info.isDirectory()) continue
     await mkdir(dirname(join(path, file)), { recursive: true })
-    await copyFile(join(main, file), join(path, file))
+    if (info.isSymbolicLink())
+      await symlink(await readlink(source), join(path, file))
+    else await copyFile(source, join(path, file))
   }
 }
 
@@ -674,9 +778,22 @@ export function currentWorktree(cwd: string): Worktree | null {
   const path = projectRoot(cwd)
   const match = /^(.*)\/\.kyubi\/worktrees\/([^/]+)$/.exec(path)
   if (!match) return null
-  const [, root, name] = match as unknown as [string, string, string]
-  const base = mergeBase(path, root)
-  return { name, path, branch: `worktree-${name}`, base, root, main: root }
+  const [, main, name] = match as unknown as [string, string, string]
+  const branch = `worktree-${name}`
+  const root = creatorOf(path, branch, main)
+  const base = baseFrom(path, root, main)
+  return { name, path, branch, base, root, main }
+}
+
+const rootKey = (branch: string) => `branch.${branch}.kyubiroot`
+
+// El checkout desde el que se creó el worktree
+function creatorOf(path: string, branch: string, main: string): string {
+  return git(path, ['config', '--get', rootKey(branch)]).out || main
+}
+
+function baseFrom(path: string, root: string, main: string): string {
+  return mergeBase(path, existsSync(root) ? root : main)
 }
 
 function mergeBase(path: string, root: string): string {
@@ -1030,6 +1147,149 @@ test('.worktreeinclude copia solo lo que además está en .gitignore', async () 
 })
 ````
 
+### `src/core/worktree.safety.test.ts` (nuevo)
+
+````ts
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { loadAgents } from '../agents/index.ts'
+import { Harness } from '../harness.ts'
+import { MockProvider, type MockTurn } from '../providers/mock.ts'
+import { ConfigSchema } from './config.ts'
+import {
+  commitWorktree,
+  createWorktree,
+  currentWorktree,
+  removeWorktree,
+} from './worktree.ts'
+
+let dir: string
+const git = (...args: string[]) =>
+  Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+    cwd: dir,
+  })
+    .stdout.toString()
+    .trim()
+
+beforeEach(async () => {
+  dir = await realpath(await mkdtemp(join(tmpdir(), 'kyubi-safety-')))
+  git('init', '-q', '-b', 'main')
+  await Bun.write(join(dir, 'app.txt'), 'original\n')
+  await Bun.write(join(dir, '.gitignore'), '.env\nnode_modules/\n')
+  git('add', '-A')
+  git('commit', '-q', '-m', 'inicio')
+})
+afterEach(() => rm(dir, { recursive: true, force: true }))
+
+test('los archivos nuevos cuentan aunque status.showUntrackedFiles=no', async () => {
+  git('config', 'status.showUntrackedFiles', 'no')
+  const worktree = await createWorktree(dir, 'untracked')
+  await Bun.write(join(worktree.path, 'new.txt'), 'trabajo\n')
+  expect(commitWorktree(worktree, 'm').changed).toBe(true)
+})
+
+test('no se borra un worktree con un archivo ignorado nuevo o editado', async () => {
+  await Bun.write(join(dir, '.env'), 'CLAVE=1')
+  await Bun.write(join(dir, '.worktreeinclude'), '.env\n')
+  const worktree = await createWorktree(dir, 'ignored')
+  await Bun.write(join(worktree.path, '.env'), 'CLAVE=2')
+  expect(commitWorktree(worktree, 'm').changed).toBe(false)
+  expect(removeWorktree(worktree)).toBe(false)
+  expect(await Bun.file(join(worktree.path, '.env')).text()).toBe('CLAVE=2')
+})
+
+test('una copia de .worktreeinclude sin tocar no impide borrar', async () => {
+  await Bun.write(join(dir, '.env'), 'CLAVE=1')
+  await Bun.write(join(dir, '.worktreeinclude'), '.env\n')
+  const worktree = await createWorktree(dir, 'clean')
+  expect(removeWorktree(worktree)).toBe(true)
+  expect(existsSync(worktree.path)).toBe(false)
+  expect(git('branch', '--list', worktree.branch)).toBe('')
+})
+
+test('.worktreeinclude admite enlaces simbólicos a directorios', async () => {
+  await mkdir(join(dir, 'node_modules/.store/pkg'), { recursive: true })
+  await Bun.write(join(dir, 'node_modules/.store/pkg/i.js'), '1')
+  await symlink('.store/pkg', join(dir, 'node_modules/pkg'))
+  await Bun.write(join(dir, '.worktreeinclude'), 'node_modules/\n')
+  const worktree = await createWorktree(dir, 'links')
+  expect(existsSync(join(worktree.path, 'node_modules/pkg/i.js'))).toBe(true)
+  expect(removeWorktree(worktree)).toBe(true)
+})
+
+test('un worktree creado desde otro mergea en él', async () => {
+  const parent = await createWorktree(dir, 'parent')
+  const child = await createWorktree(parent.path, 'child')
+  expect(currentWorktree(child.path)?.root).toBe(parent.path)
+})
+
+test('se puede reutilizar el nombre tras git worktree remove', async () => {
+  const worktree = await createWorktree(dir, 'otra')
+  git('worktree', 'remove', worktree.path)
+  await createWorktree(dir, 'otra')
+  expect(existsSync(join(worktree.path, '.git'))).toBe(true)
+})
+
+test('-w con nombre vacío se rechaza', () => {
+  const cli = join(import.meta.dir, '../cli.ts')
+  const result = Bun.spawnSync(
+    [process.execPath, cli, '-w', '', '-p', 'hola', '--provider', 'mock'],
+    { cwd: dir, env: { ...process.env, KYUBI_HOME: join(dir, '.home') } },
+  )
+  expect(result.exitCode).toBe(1)
+  expect(result.stderr.toString()).toContain('Nombre de worktree no válido')
+})
+
+test('un isolation desconocido en el frontmatter es un error', async () => {
+  await Bun.write(
+    join(dir, '.kyubi/agents/a.md'),
+    '---\nname: a\nisolation: worktre\n---\nhola\n',
+  )
+  expect(loadAgents(dir)).rejects.toThrow('isolation')
+})
+
+const harness = (cwd: string, steps: MockTurn[] = []) =>
+  new Harness({
+    config: ConfigSchema.parse({
+      provider: 'mock',
+      permissions: { allow: ['enter_worktree'] },
+    }),
+    cwd,
+    provider: new MockProvider(() => steps.shift()!),
+  })
+
+test('/fork sigue en el worktree y /clear vuelve a la carpeta original', async () => {
+  const h = harness(dir, [
+    { toolCalls: [{ name: 'enter_worktree', input: { name: 'charla' } }] },
+    { text: 'dentro' },
+  ])
+  await Array.fromAsync(h.submit('entra', new AbortController().signal))
+  h.fork()
+  expect(h.workdir).toBe(join(dir, '.kyubi/worktrees/charla'))
+  h.clear()
+  expect(h.workdir).toBe(dir)
+  await h.flush()
+})
+
+test('/worktree con un argumento desconocido no hace commit', async () => {
+  const worktree = await createWorktree(dir, 'argumento')
+  await Bun.write(join(worktree.path, 'nuevo.txt'), 'pendiente')
+  const h = harness(worktree.path)
+  await Array.fromAsync(
+    h.submit('/worktree bogus', new AbortController().signal),
+  )
+  await h.flush()
+  expect(
+    Bun.spawnSync(['git', 'status', '--porcelain'], {
+      cwd: worktree.path,
+    }).stdout.toString(),
+  ).toContain('nuevo.txt')
+})
+````
+
 ### `src/ui/app.test.tsx` (cambios)
 
 ````diff
@@ -1046,7 +1306,7 @@ test('.worktreeinclude copia solo lo que además está en .gitignore', async () 
 ## Comprueba
 
 ```bash
-bun test     # 124 tests: aislamiento de subagentes en worktrees, sin perder cambios
+bun test     # 134 tests: aislamiento de subagentes en worktrees, sin perder cambios
 bun src/cli.ts -w experimento
 ```
 
