@@ -14,6 +14,7 @@ import { ChatItemView } from './components/chat-item'
 import { PermissionDialog } from './components/permission-dialog'
 import { QuestionDialog } from './components/question-dialog'
 import { SelectDialog } from './components/select-dialog'
+import { CommandMenu } from './components/command-menu'
 import { itemsFromMessages, notice, reduce, type ChatItem } from './store'
 import { theme } from './theme'
 import { Logo } from './components/logo'
@@ -25,6 +26,8 @@ type Dialog =
 
 export function App(props: { harness: Harness; onExit: () => void }) {
   const harness = props.harness
+  harness.picker = true // la TUI puede mostrar modales
+  const currentModel = () => `${harness.provider.id}/${harness.model.id}`
   const renderer = useRenderer()
   const syntaxStyle = SyntaxStyle.fromStyles(
     {
@@ -52,6 +55,8 @@ export function App(props: { harness: Harness; onExit: () => void }) {
   const [expanded, setExpanded] = createSignal(false)
   const [usage, setUsage] = createSignal('')
   const [suggestions, setSuggestions] = createSignal<Command[]>([])
+  const [cursor, setCursor] = createSignal(0) // fila elegida del menú de "/"
+  const [model, setModel] = createSignal(currentModel())
 
   let editor: TextareaRenderable | undefined
   let controller: AbortController | undefined
@@ -96,10 +101,15 @@ export function App(props: { harness: Harness; onExit: () => void }) {
           case 'select_request':
             setDialog({ kind: 'select', request: event.request })
             break
+          case 'prefill':
+            editor?.setText(event.text)
+            editor?.gotoBufferEnd()
+            break
           case 'tasks_updated':
             setTasks(event.tasks)
             break
           case 'session_loaded':
+            setModel(currentModel()) // /model cambia de agente
             setTasks(structuredClone(harness.tasks.tasks))
             setUsage('')
             break
@@ -136,13 +146,44 @@ export function App(props: { harness: Harness; onExit: () => void }) {
   // Autocompletado: mientras escribe "/nom", se sugieren los comandos que encajan
   function updateSuggestions(text: string) {
     const match = /^\/(\S*)$/.exec(text)
-    setSuggestions(
-      match ? harness.commands.complete(match[1]!).slice(0, 6) : [],
-    )
+    setSuggestions(match ? harness.commands.complete(match[1]!) : [])
+    setCursor(0)
+  }
+
+  function writeCommand(command: Command) {
+    editor?.setText(`/${command.name} `)
+    editor?.gotoBufferEnd()
+    setSuggestions([])
+  }
+
+  // Teclas del menú de "/". Devuelve false si la tecla no es para él
+  function menuKey(key: { name: string; shift: boolean }): boolean {
+    const commands = suggestions()
+    const selected = commands[cursor()]
+    if (!selected || dialog()) return false
+    const count = commands.length
+    if (key.name === 'up') setCursor((c) => (c - 1 + count) % count)
+    else if (key.name === 'down') setCursor((c) => (c + 1) % count)
+    else if (key.name === 'escape') setSuggestions([])
+    else if (key.name === 'tab' && !key.shift) writeCommand(selected)
+    else if (key.name === 'return' && !key.shift) {
+      // Escrito entero: se envía como siempre
+      const typed = editor?.plainText.slice(1) ?? ''
+      if (harness.commands.get(typed) === selected) return false
+      // Si pide un argumento o admite instrucciones, solo se escribe
+      if (selected.argsHint?.startsWith('<') || selected.source !== 'builtin')
+        writeCommand(selected)
+      else {
+        editor?.setText(`/${selected.name}`)
+        void submit()
+      }
+    } else return false
+    return true
   }
 
   useKeyboard((key) => {
-    if (key.ctrl && key.name === 'c') {
+    if (menuKey(key)) key.preventDefault()
+    else if (key.ctrl && key.name === 'c') {
       key.preventDefault()
       if (busy()) controller?.abort()
       else if (editor?.plainText.length) editor.setText('')
@@ -155,11 +196,6 @@ export function App(props: { harness: Harness; onExit: () => void }) {
       const now = Date.now()
       if (now - lastEscape < 500) void runAgent('/rewind')
       lastEscape = now
-    } else if (key.name === 'tab' && !key.shift && suggestions().length) {
-      key.preventDefault()
-      editor?.setText(`/${suggestions()[0]!.name}`)
-      editor?.gotoBufferEnd()
-      setSuggestions([])
     } else if (key.name === 'tab' && key.shift) {
       key.preventDefault()
       setMode(harness.cycleMode())
@@ -196,7 +232,7 @@ export function App(props: { harness: Harness; onExit: () => void }) {
   return (
     <box flexDirection="column" width="100%" height="100%" padding={1}>
       <text fg={theme.accent} flexShrink={0}>
-        kyubi · {harness.provider.id}/{harness.model.id} · {harness.cwd}
+        kyubi · {model()} · {harness.cwd}
       </text>
       <Logo />
 
@@ -261,6 +297,10 @@ export function App(props: { harness: Harness; onExit: () => void }) {
         )}
       </Show>
 
+      <Show when={suggestions().length && !dialog()}>
+        <CommandMenu commands={suggestions()} cursor={cursor()} />
+      </Show>
+
       <box
         borderStyle="single"
         border={['left']}
@@ -289,16 +329,6 @@ export function App(props: { harness: Harness; onExit: () => void }) {
           onContentChange={() => updateSuggestions(editor?.plainText ?? '')}
         />
       </box>
-
-      <For each={suggestions()}>
-        {(command) => (
-          <text fg={theme.muted} flexShrink={0}>
-            {'  '}/{command.name}
-            {command.argsHint ? ` ${command.argsHint}` : ''} -{' '}
-            {command.description}
-          </text>
-        )}
-      </For>
 
       <box
         flexDirection="row"

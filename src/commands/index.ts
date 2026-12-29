@@ -14,7 +14,10 @@ export class CommandRegistry {
   }
 
   get(name: string): Command | undefined {
-    return this.commands.get(name)
+    return (
+      this.commands.get(name) ??
+      this.list().find((command) => command.aliases?.includes(name))
+    )
   }
 
   list(): Command[] {
@@ -25,7 +28,11 @@ export class CommandRegistry {
 
   // Comandos que empiezan por lo que el usuario lleva escrito (para autocompletar)
   complete(prefix: string): Command[] {
-    return this.list().filter((command) => command.name.startsWith(prefix))
+    return this.list().filter((command) =>
+      [command.name, ...(command.aliases ?? [])].some((name) =>
+        name.startsWith(prefix),
+      ),
+    )
   }
 }
 

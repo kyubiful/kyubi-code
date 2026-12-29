@@ -39,12 +39,20 @@ export type AgentEventBody =
     }
   | { type: 'file_changed'; change: FileChange } // write/edit: se guarda como checkpoint
   | { type: 'select_request'; request: SelectRequest } // un /comando pide elegir algo
+  | { type: 'prefill'; text: string } // un /comando deja texto en la caja
 
 // Elegir una opción de la lista (lo usan /resume, /rewind...)
+export type SelectOption = {
+  label: string
+  description?: string
+  group?: string // cabecera bajo la que se agrupa (p.ej. el provider)
+  current?: boolean // la que está en uso: el cursor empieza en ella
+}
+
 export type SelectRequest = {
   requestId: string
   title: string
-  options: { label: string; description?: string }[]
+  options: SelectOption[]
   respond(index: number | null): void // null = cancelado
 }
 
