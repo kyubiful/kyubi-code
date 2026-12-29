@@ -32,6 +32,7 @@ export type AgentOptions = {
   // (ej. el recordatorio de tareas abiertas)
   reminder?: () => string | undefined
   hooks?: HookRunner
+  protectedRoot?: string // repo principal: no se escribe en él desde un worktree
   dialogs?: Mutex // Los subagentes comparten el del agente principal
   // Antes de cada llamada al modelo: si devuelve algo, el historial se sustituye por
   // la versión compactada. Lo decide el harness, que conoce la config
@@ -97,6 +98,12 @@ export class Agent implements AgentRunner {
       .finally(() => channel.close())
 
     return channel
+  }
+
+  // Cambia la carpeta de trabajo en mitad de la conversación (worktree)
+  // Vale desde la siguiente tool
+  moveTo(cwd: string, protectedRoot?: string, hooks?: HookRunner): void {
+    Object.assign(this.opts, { cwd, protectedRoot, hooks })
   }
 
   // Añade un mensaje del usuario que se entregará al modelo al final del turno actual
@@ -353,6 +360,7 @@ export class Agent implements AgentRunner {
     const interactive = this.opts.permissions?.interactive ?? true
     return {
       cwd: this.opts.cwd,
+      protectedRoot: this.opts.protectedRoot,
       signal,
       agentId: this.id,
       emit,

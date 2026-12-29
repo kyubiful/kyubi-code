@@ -93,5 +93,6 @@ test('autocompleta comandos con tab', async () => {
   await waitFor(t, '/help - Lista los comandos')
   t.mockInput.pressTab()
   t.mockInput.pressEnter()
-  await waitFor(t, '/clear - Empieza una conversación nueva')
+  // La salida de /help es larga: se comprueba la última línea, que es la que queda a la vista
+  await waitFor(t, '/worktree [merge]')
 })

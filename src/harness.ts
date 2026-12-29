@@ -18,6 +18,13 @@ import {
 } from './core/config'
 import { buildSystemPrompt, formatEnv, gatherEnv } from './core/context'
 import { Mutex } from './core/mutex'
+import {
+  commitWorktree,
+  createWorktree,
+  currentWorktree,
+  removeWorktree,
+  type Worktree,
+} from './core/worktree'
 import { matchesRule, parseRule } from './core/permissions'
 import type { AgentEvent, AgentEventBody } from './core/events'
 import { Permissions, type PermissionMode } from './core/permissions'
@@ -47,6 +54,7 @@ import { buildinTools } from './tools'
 import { echoTool } from './tools/echo'
 import { questionTool } from './tools/question'
 import { taskTools } from './tools/tasks'
+import { worktreeTools } from './tools/worktree'
 import { webTools } from './tools/web'
 
 export type HarnessOptions = {
@@ -85,6 +93,8 @@ export class Harness {
   agent: Agent
   session: SessionStore
   private lastMessageId: string | null = null
+  // Worktree en el que se ha entrado durante la conversación
+  private worktree: Worktree | undefined
   // Un único diálogo a la vez, aunque pregunten varios subagentes en paralelo
   private dialogs = new Mutex()
   private titlePending: Promise<void> | null = null
@@ -191,6 +201,13 @@ export class Harness {
     this.tasks.tasks = this.session.tasks()
     this.agent = this.createAgent(this.session.messages())
 
+    for (const tool of worktreeTools(
+      (name) => this.enterWorktree(name),
+      () => this.exitWorktree(),
+    )) {
+      this.tools.register(tool)
+    }
+
     const agents = opts.agents ?? builtinAgents
     if (agents.length) {
       this.tools.register(
@@ -199,6 +216,43 @@ export class Harness {
         ),
       )
     }
+  }
+
+  // Carpeta en la que trabaja ajora el agente principal
+  get workdir(): string {
+    return this.worktree?.path ?? this.cwd
+  }
+
+  private hooksFor(cwd: string): HookRunner {
+    return cwd === this.cwd ? this.hooks : this.hooks.at(cwd)
+  }
+
+  private async enterWorktree(name: string): Promise<string> {
+    if (this.worktree || currentWorktree(this.cwd)) {
+      throw new Error('Ya estás en un worktree')
+    }
+    this.worktree = await createWorktree(this.cwd, name)
+    const { path, branch, main } = this.worktree
+    this.agent.moveTo(path, main, this.hooksFor(path))
+    return `Ahora trabajas en ${path} (rama ${branch}). Usa rutas relativas o de esta carpeta.`
+  }
+
+  private exitWorktree(): string {
+    const worktree = this.worktree
+    if (!worktree) throw new Error('No has entrado en ningún worktree')
+    // Si el commit falla, lanza y seguimos dentro: no se pierde nada
+    const { changed, stat } = commitWorktree(
+      worktree,
+      `kyubi: cambios de ${worktree.name}`,
+    )
+    this.worktree = undefined
+    this.agent.moveTo(this.cwd, undefined, this.hooks)
+    if (!changed) {
+      return removeWorktree(worktree)
+        ? `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
+        : `De vuelta en ${this.cwd}. Sin cambios que commitear, pero ${worktree.path} tiene archivos ignorados: se conserva.`
+    }
+    return `De vuelta en ${this.cwd}. Los cambios siguen en la rama ${worktree.branch}:\n${stat}\nPara traerlos: git merge ${worktree.branch}`
   }
 
   // Ejecuta un subagente: contexto limpio, sus propias tools y su propia sesión.
@@ -212,9 +266,18 @@ export class Harness {
     const allowed = definition.tools?.map(parseRule)
     const tools = this.tools.filter(
       (tool) =>
-        tool.name !== 'agent' &&
+        !['agent', 'enter_worktree', 'exit_worktree'].includes(tool.name) &&
         (!allowed || allowed.some((rule) => matchesRule(rule, tool.name))),
     )
+
+    // Con isolation: 'worktree' (en la llamada o en la definición), el subagente
+    // trabaja en su propia copia. Si no, donde esté el agente lo llama
+    const worktree =
+      (input.isolation ?? definition.isolation) === 'worktree'
+        ? await createWorktree(ctx.cwd, `agent-${newId().slice(0, 8)}`)
+        : undefined
+
+    const cwd = worktree?.path ?? ctx.cwd
 
     const session = SessionStore.create(this.cwd, {
       parentSessionId: this.session.id,
@@ -229,13 +292,15 @@ export class Harness {
         ? findModel(this.provider, definition.model).id
         : this.model.id,
       tools,
-      system: `${definition.systemPrompt}\n\n${formatEnv(gatherEnv(this.cwd))}`,
-      cwd: this.cwd,
+      system: `${definition.systemPrompt}\n\n${formatEnv(gatherEnv(cwd))}`,
+      cwd,
       agentId: `${definition.name}-${newId().slice(0, 6)}`,
       parentAgentId: ctx.agentId,
       sessionId: session.id,
       permissions: this.permissions,
-      hooks: this.hooks,
+      // En un worktree, los hooks actúan sobre él y las tools no pueden escribir en el repo principal
+      hooks: this.hooksFor(cwd),
+      protectedRoot: worktree?.main ?? ctx.protectedRoot,
       dialogs: this.dialogs,
     })
 
@@ -252,7 +317,25 @@ export class Harness {
       (message) => message.role === 'assistant',
     )
 
-    const answer = last ? messageText(last).trim() : ''
+    let answer = last ? messageText(last).trim() : ''
+
+    if (worktree) {
+      try {
+        const { changed, stat } = commitWorktree(
+          worktree,
+          `kyubi: ${input.description}`,
+        )
+        if (changed) {
+          answer += `\n\nLos cambios están en la rama ${worktree.branch} (worktree ${worktree.path}):\n${stat}\nPara traerlos: git merge ${worktree.branch}`
+        } else if (!removeWorktree(worktree)) {
+          // Sin cambios se borra, salvo que tenga archivos ignorados propios
+          answer += `\n\nEl worktree se conserva en ${worktree.path}: tiene archivos ignorados.`
+        }
+      } catch (error) {
+        answer += `\n\nNo se pudo hacer commit, el worktree se conserva en ${worktree.path}.\n${errorMessage(error)}`
+      }
+    }
+
     if (ctx.signal.aborted) return `${answer}\n\n[subagente cancelado]`.trim()
     return `${answer || '(el subagente no devolvió texto)'}\n\n[subagente ${definition.name}: ${turns} turno/s, transcripción ${session.id.slice(0, 8)}]`
   }
@@ -260,7 +343,14 @@ export class Harness {
   // Copia la conversación a una sesión nueva y sigue en ella
   fork(): void {
     const title = this.session.title
+    // Es la misma conversación: sigue en el worktree en el que estaba
+    const worktree = this.worktree
     this.loadSession(this.session.fork())
+    if (worktree) {
+      this.worktree = worktree
+      const { path, main } = worktree
+      this.agent.moveTo?.(path, main, this.hooksFor(path))
+    }
     if (title) this.rename(`${title} (fork)`)
   }
 
@@ -305,10 +395,11 @@ export class Harness {
       model: this.model.id,
       tools: this.tools,
       system: this.system,
-      cwd: this.cwd,
+      cwd: this.workdir,
       sessionId: this.session.id,
       permissions: this.permissions,
-      hooks: this.hooks,
+      hooks: this.hooksFor(this.workdir),
+      protectedRoot: this.worktree?.main,
       dialogs: this.dialogs,
       reminder: () => this.tasks.reminder(),
       maybeCompact: (messages, lastUsage, signal) =>
@@ -354,6 +445,7 @@ export class Harness {
 
   // Cambia a otra sesión (nueva o retomada)
   loadSession(session: SessionStore): void {
+    this.worktree = undefined
     this.session = session
     this.tasks.tasks = session.tasks()
     this.usage.reset()

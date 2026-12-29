@@ -8,6 +8,7 @@
 //   description: Revisa cambios buscando bugs. Úsalo después de cambios grandes.
 //   tools: [read, grep, glob, bash]
 //   model: gpt-5.1-codex-mini
+//   isolation: worktree
 //   ---
 //   Eres un revisor de código..
 import { join } from 'node:path'
@@ -54,12 +55,16 @@ export async function loadAgents(cwd: string): Promise<AgentDefinition[]> {
     for (const file of await readMarkdownDir(dir)) {
       const { data, body } = file.frontmatter
       const name = String(data.name ?? file.name)
+      // Un valor mal escrito no puede dejar al agente sin aislar en silencio
+      if (data.isolation && data.isolation !== 'worktree')
+        throw new Error(`Agente ${name}: isolation solo admite "worktree"`)
       agents.set(name, {
         name,
         description: String(data.description ?? ''),
         tools: parseTools(data.tools),
         model: data.model ? String(data.model) : undefined,
         systemPrompt: body.trim(),
+        isolation: data.isolation === 'worktree' ? 'worktree' : undefined,
         source,
       })
     }
@@ -102,6 +107,12 @@ ${list}`,
       prompt: z
         .string()
         .describe('La tarea completa, con todo el contexto necesario'),
+      isolation: z
+        .enum(['worktree'])
+        .optional()
+        .describe(
+          'worktree: trabaja en una copia aislada del repo. Úsala SOLO si el usuario pide worktrees',
+        ),
     }),
     // El subagente no toca nada por sí mismo: sus tools pasan por los permisos.
     // Marcala como solo lectura permite lanzar varios en paralelo

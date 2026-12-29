@@ -12,6 +12,7 @@ export type FileChange = {
 
 export interface ToolContext {
   cwd: string
+  protectedRoot?: string // fuera del `cwd` no se puede escribir dentro de esta carpeta
   signal: AbortSignal
   agentId: string
   recordFileChange?(change: FileChange): void
