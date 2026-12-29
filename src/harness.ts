@@ -241,7 +241,7 @@ export class Harness {
 
     let turns = 0
     for await (const event of agent.run(input.prompt, ctx.signal)) {
-      ctx.fordward?.(event)
+      ctx.forward?.(event)
       if (event.type === 'message_added')
         session.append({ type: 'message', message: event.message })
       if (event.type === 'turn_start') turns = event.turn

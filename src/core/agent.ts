@@ -357,7 +357,7 @@ export class Agent implements AgentRunner {
       agentId: this.id,
       emit,
       // Reenvía tal cual los eventos de otro agente (los del subagente)
-      fordward: (event) => this.channel?.push(event),
+      forward: (event) => this.channel?.push(event),
       // Los cambios de archivos viajan como eventos: así llegan a la sesión en orden
       recordFileChange: (change) => emit({ type: 'file_changed', change }),
       ask: interactive

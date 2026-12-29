@@ -19,7 +19,7 @@ export interface ToolContext {
   ask?: { question(questions: Question[]): Promise<QuestionAnswer[] | null> }
   // Emitir eventos propios (tasks_updated, eventos de subagentes...)
   emit?(event: AgentEventBody): void
-  fordward?(event: AgentEvent): void // Subagentes
+  forward?(event: AgentEvent): void // Subagentes
 }
 
 export interface Tool<I> {
