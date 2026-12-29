@@ -4,6 +4,7 @@
 import { join } from 'node:path'
 import { z } from 'zod'
 import { HookSchema } from '../hooks/types'
+import { McpServerConfigSchema } from '../mcp/types'
 import { kyubiHome, projectDir } from './paths'
 
 // Schema-first: el tipo Config se deriva del schema, no se escribe dos veces.
@@ -20,7 +21,7 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   hooks: HookSchema.default({}),
-  mcpServers: z.record(z.string(), z.unknown()).default({}),
+  mcpServers: z.record(z.string(), McpServerConfigSchema).default({}),
   env: z.record(z.string(), z.string()).default({}),
   compaction: z
     .object({

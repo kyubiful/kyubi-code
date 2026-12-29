@@ -290,6 +290,36 @@ export function builtinCommands(): Command[] {
       },
     },
     {
+      name: 'mcp',
+      description: 'Estado de los servidores MCP (o /mcp reconnect <nombre>)',
+      argsHint: '[reconnect <nombre>]',
+      source: 'builtin',
+      async run({ args, harness, print }) {
+        const [action, name] = args.split(/\s+/)
+        if (action === 'reconnect' && name) {
+          await harness.reconnectMcp(name)
+        }
+
+        const statuses = harness.mcp.status()
+        if (!statuses.length) {
+          print(
+            'No hay servidores MCP configurados (sección "mcpServers" de la config)',
+          )
+          return handled
+        }
+        const icon = { connecting: '...', connected: '✓', failed: '✗' }
+        print(
+          statuses
+            .map(
+              (s) =>
+                `${icon[s.state]} ${s.name}: ${s.state === 'failed' ? s.error : `${s.toolCount} tools`}`,
+            )
+            .join('\n'),
+        )
+        return handled
+      },
+    },
+    {
       name: 'tasks',
       description: 'Muestra la lista de tareas',
       source: 'builtin',

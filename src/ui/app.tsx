@@ -329,7 +329,7 @@ export async function startTui(opts: { resume?: string } = {}): Promise<void> {
           harness={harness}
           onExit={async () => {
             renderer?.destroy()
-            await harness.session.flush() // que no se pierda lo último de la sesión
+            await harness.close() // cierra los MCP y termina de guardar la sesión
             process.exit(0)
           }}
         />

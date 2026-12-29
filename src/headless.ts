@@ -79,7 +79,7 @@ export async function runHeadless(opts: HeadlessOptions): Promise<void> {
     `tokens: in ${formatTokens(total.inputTokens)} (cached ${formatTokens(total.cachedTokens ?? 0)})` +
       ` / out ${formatTokens(total.outputTokens)} - ${context.percent}% de contexto`,
   )
-  await harness.flush()
+  await harness.close()
   console.error(`sesión: ${harness.session.id}`)
   if (!ok) process.exitCode = 1
 }

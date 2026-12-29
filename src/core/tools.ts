@@ -63,6 +63,13 @@ export class ToolRegistry {
     this.tools.set(tool.name, tool)
   }
 
+  // Quita las tools que cumplan con la condición (ej: las de un servidor MCP al reconectar)
+  unregister(predicate: (tool: AnyTool) => boolean): void {
+    for (const tool of this.list()) {
+      if (predicate(tool)) this.tools.delete(tool.name)
+    }
+  }
+
   get(name: string): AnyTool | undefined {
     return this.tools.get(name)
   }

@@ -23,6 +23,7 @@ import { ToolRegistry, errorMessage } from './core/tools'
 import { messageText, newId, type Message, type Usage } from './core/types'
 import { UsageTracker } from './core/usage'
 import { HookRunner } from './hooks/runner'
+import { McpManager } from './mcp/manager.ts'
 import { createProvider } from './providers'
 import {
   loadSkills,
@@ -67,6 +68,7 @@ export class Harness {
   readonly cwd: string
   system: string
   readonly hooks: HookRunner
+  readonly mcp: McpManager
   readonly tools: ToolRegistry
   readonly permissions: Permissions
   readonly commands: CommandRegistry
@@ -103,8 +105,29 @@ export class Harness {
       skills,
       session,
     })
+    await harness.connectMcp()
     await harness.sessionStart(session ? 'resume' : 'new')
     return harness
+  }
+
+  // Conecta los serviores MCP y registra sus tools
+  async connectMcp(): Promise<void> {
+    await this.mcp.connectAll()
+    for (const tool of this.mcp.tools()) this.tools.register(tool)
+  }
+
+  async reconnectMcp(name: string): Promise<void> {
+    this.tools.unregister((tool) => tool.name.startsWith(`mcp__${name}__`))
+    await this.mcp.connect(name)
+    for (const tool of this.mcp.tools()) {
+      if (!this.tools.get(tool.name)) this.tools.register(tool)
+    }
+  }
+
+  // Al salir: cerrar los servidores MCP y terminar de escribir la sesión
+  async close(): Promise<void> {
+    await this.mcp.close()
+    await this.flush()
   }
 
   // SessionStart: lo que devuelvan los hooks se añade al system prompt
@@ -126,6 +149,7 @@ export class Harness {
       this.provider,
       this.config.model ?? this.provider.models()[0]!.id,
     )
+    this.mcp = new McpManager(this.config.mcpServers, this.cwd)
     this.hooks = new HookRunner(
       this.config.hooks,
       this.cwd,
@@ -403,7 +427,12 @@ export class Harness {
     )
     if (!compacted) return false
     const { summary, summaryId, firstKeptId } = compacted
-    this.session.append({ type: 'compaction', summary, summaryId, firstKeptId })
+    this.session.append({
+      type: 'compaction',
+      summary,
+      summaryId,
+      firstKeptId,
+    })
     this.usage.reset()
     this.agent = this.createAgent(this.session.messages())
     return true
