@@ -30,6 +30,7 @@ git clone docs/roadmap/kyubi-referencia.bundle ../kyubi-referencia
 cd ../kyubi-referencia
 git checkout step8            # el código tal como queda al terminar el paso 8
 git diff step7 step8          # qué cambia el paso 8
+git diff step24 step24b       # los pasos 24b y 24c tienen sus propios tags
 bun install && bun add zod@^4.6.7 && bun test   # (la referencia ya trae el resto de dependencias)
 ```
 
@@ -95,12 +96,14 @@ Todo lo demás (config, permisos, sesiones, hooks, skills, MCP, subagentes) se c
 | [21. Skills](roadmap/21-skills.md) | Instrucciones que se cargan bajo demanda | 107 |
 | [22. MCP](roadmap/22-mcp.md) | Tools de servidores MCP | 110 |
 | [23. Subagentes](roadmap/23-subagentes.md) | Delegar en agentes con contexto limpio | 112 |
-| [24. Worktrees](roadmap/24-worktrees.md) | Tareas aisladas en git worktrees | 114 |
+| [24. Worktrees](roadmap/24-worktrees.md) | Tareas aisladas en git worktrees | 136 |
+| [24b. Menú y modales](roadmap/24b-menu-modales.md) | Menú de `/`, `/model` y `/skills` | 142 |
+| [24c. Agentes principales](roadmap/24c-agentes-principales.md) | Elegir agente, con sus tools, permisos y delegación | 173 |
 | **Fase G — Más providers** | | |
-| [25. Claude (Agent SDK)](roadmap/25-claude-sdk.md) | Claude con tu suscripción | 118 |
-| [26. Claude (API)](roadmap/26-anthropic-api.md) | Claude con API key y tu propio loop | 120 |
-| [27. GitHub Copilot](roadmap/27-copilot.md) | Device flow, Chat Completions y los modelos de tu plan | 123 |
-| [28. Codex delegado](roadmap/28-codex-sdk.md) *(opcional)* | Codex SDK: otro enfoque para delegar el loop | 127 |
+| [25. Claude (Agent SDK)](roadmap/25-claude-sdk.md) | Claude con tu suscripción | 177 |
+| [26. Claude (API)](roadmap/26-anthropic-api.md) | Claude con API key y tu propio loop | 179 |
+| [27. GitHub Copilot](roadmap/27-copilot.md) | Device flow, Chat Completions y los modelos de tu plan | 182 |
+| [28. Codex delegado](roadmap/28-codex-sdk.md) *(opcional)* | Codex SDK: otro enfoque para delegar el loop | 187 |
 
 ## Estructura final
 
@@ -135,7 +138,7 @@ src/
 | `core/types.ts` | `ContentBlock`, `Message`, `Usage`, `ProviderData` | 1 |
 | `core/provider.ts` | `ModelInfo`, `ToolSpec`, `StopReason`, `StreamRequest`, `ProviderEvent`, `Provider`, `ProviderError` | 2 |
 | `core/tools.ts` | `Tool`, `AnyTool`, `ToolContext`, `ToolResult`, `ToolRegistry`, `FileChange` | 4, 8, 13 |
-| `core/events.ts` | `AgentEvent`, `AgentEventBody`, `SelectRequest` | 5 (crece casi en cada paso) |
+| `core/events.ts` | `AgentEvent`, `AgentEventBody`, `SelectOption`, `SelectRequest` | 5 (crece casi en cada paso) |
 | `core/agent.ts` | `Agent`, `AgentOptions`, `AgentRunner`, `Compacted` | 5, 19, 25 |
 | `core/usage.ts` | `UsageTracker`, `ContextUsage` | 7 |
 | `core/config.ts` | `ConfigSchema`, `Config` | 9 |
@@ -149,12 +152,12 @@ src/
 | `hooks/types.ts` | `HookEventName`, `HookConfig`, `HookInput`, `HookResult` | 20 |
 | `skills/index.ts` | `SkillMeta` | 21 |
 | `mcp/types.ts` | `McpServerConfig`, `McpServerStatus` | 22 |
-| `agents/types.ts` | `AgentDefinition`, `AgentToolInput` | 23 |
+| `agents/types.ts` | `AgentDefinition`, `AgentToolInput` | 23, 24c |
 | `core/tool-runner.ts` | `ToolRunner`, `ToolOutput` | 25 |
 
 ## Qué está verificado y qué no
 
-- **Verificado**: los 28 pasos, uno a uno desde un clon limpio, con `bun check` y `bun test`. También que aplicar esta guía sobre el repo inicial da exactamente ese código. Las tools, los permisos, las sesiones, la TUI (con el renderer de pruebas de OpenTUI), los hooks (con scripts reales), MCP (con un servidor real por stdio), los subagentes y los worktrees (con repos git reales), el provider de Anthropic (contra un servidor que simula la API), Copilot (contra un GitHub simulado) y la traducción de Codex (con un cliente falso).
+- **Verificado**: los pasos, uno a uno desde un clon limpio, con `bun check` y `bun test`. También que aplicar esta guía da exactamente el código del repo de referencia. Los pasos 24 a 28 se rehicieron después y se comprobaron igual partiendo del paso 23; en macOS fallan 2 tests de la referencia (rutas `/private/var`). Las tools, los permisos, las sesiones, la TUI (con el renderer de pruebas de OpenTUI), los hooks (con scripts reales), MCP (con un servidor real por stdio), los subagentes y los worktrees (con repos git reales), el provider de Anthropic (contra un servidor que simula la API), Copilot (contra un GitHub simulado) y la traducción de Codex (con un cliente falso).
 - **No probado contra el servicio real**: el login y el backend de ChatGPT (paso 6), Brave Search (paso 14), el Claude Agent SDK (paso 25), GitHub Copilot (paso 27) y Codex (paso 28), porque necesitan tus cuentas. Cada paso explica cómo depurarlo si algo no encaja.
 
 ## Cómo extender kyubi

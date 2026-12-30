@@ -17,7 +17,7 @@ El Codex SDK lanza Codex CLI por debajo (el binario viene con el paquete) y usa 
 | Hooks | sí (por el `ToolRunner`) | no |
 | Eventos | texto token a token | un evento por acción terminada |
 
-Como Codex no puede preguntar, el modo de permisos se traduce a su sandbox: en modo `plan` es `read-only` y en el resto `workspace-write` (solo puede escribir dentro del proyecto). Cada acción de Codex (un comando, un cambio de archivos, una búsqueda...) se muestra en la UI como una tool, y su lista de tareas aparece en el mismo panel que las nuestras. Pero las decide y ejecuta Codex: kyubi solo las enseña.
+Como Codex no puede preguntar, los límites se traducen a su sandbox: es `read-only` en modo `plan` **o si el agente no tiene `write`, `edit` y `bash`** (paso 24c), y `workspace-write` (solo puede escribir dentro del proyecto) en el resto. La lista `tools` no puede filtrar las tools de Codex y con él no hay delegación: el sandbox es el único límite. Cada acción de Codex (un comando, un cambio de archivos, una búsqueda...) se muestra en la UI como una tool, y su lista de tareas aparece en el mismo panel que las nuestras. Pero las decide y ejecuta Codex: kyubi solo las enseña.
 
 Codex no admite un system prompt propio, así que las instrucciones de kyubi van delante del primer mensaje. Su thread se guarda en la sesión (`provider_session`) para retomarlo con `--continue`.
 
@@ -36,7 +36,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 ### `src/harness.ts` (cambios)
 
 ````diff
-@@ -36,6 +36,7 @@ import {
+@@ -44,6 +44,7 @@ import {
    ClaudeSdkAgent,
    PROVIDER_ID as CLAUDE_ID,
  } from './providers/claude-sdk.ts'
@@ -44,7 +44,16 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  import { createProvider } from './providers/index.ts'
  import {
    loadSkills,
-@@ -212,7 +213,7 @@ export class Harness {
+@@ -199,7 +200,7 @@ export class Harness {
+       this.system += `\n\n# Contexto de los hooks\n\n${result.additionalContext}`
+       this.agent = this.createAgent(
+         this.agent.messages,
+-        this.session.providerSession(CLAUDE_ID),
++        this.session.providerSession(this.provider.id),
+       )
+     }
+   }
+@@ -247,7 +248,7 @@ export class Harness {
      this.tasks.tasks = this.session.tasks()
      this.agent = this.createAgent(
        this.session.messages(),
@@ -52,19 +61,37 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +      this.session.providerSession(this.provider.id),
      )
  
-     const agents = opts.agents ?? builtinAgents
-@@ -318,6 +319,10 @@ export class Harness {
+     for (const tool of worktreeTools(
+@@ -283,6 +284,8 @@ export class Harness {
+       this.config.defaultAgent ??
+       (this.primaryAgents.includes(defaultAgent) ? undefined : 'kyubi')
+     if (initial !== undefined) {
++      // Codex solo recibe las instrucciones al empezar su thread: con otro agente, thread nuevo
++      const sameAgent = initial === (this.session.agent ?? 'kyubi')
+       this.switchAgent(initial)
+       // Lo pedido en la línea de comandos manda sobre el agente
+       if (opts.flags?.model) {
+@@ -292,7 +295,7 @@ export class Harness {
+       if (opts.flags?.mode) this.permissions.mode = this.baseMode!
+       this.agent = this.createAgent(
+         this.agent.messages,
+-        this.session.providerSession(CLAUDE_ID),
++        sameAgent ? this.session.providerSession(this.provider.id) : undefined,
+       )
+     }
+   }
+@@ -563,6 +566,10 @@ export class Harness {
        // El SDK hace su propia compaction: no le pasamos maybeCompact
        return new ClaudeSdkAgent({ ...opts, ...shared })
      }
-+    if (this.provider.id === CODEX_ID) {
++    if (opts.provider.id === CODEX_ID) {
 +      // Codex usa sus tools y su sandbox: no recibe las nuestras ni los hooks
 +      return new CodexAgent({ ...opts, permissions: this.permissions })
 +    }
      return new Agent({
        ...opts,
        ...shared,
-@@ -373,7 +378,7 @@ export class Harness {
+@@ -615,7 +622,7 @@ export class Harness {
      this.usage.reset()
      this.agent = this.createAgent(
        session.messages(),
@@ -86,6 +113,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 // dos cosas: Codex usa sus propias tools (shell, aplicar parches...) y no puede
 // preguntar nada durante la ejecución. Lo que nos protege es su SANDBOX:
 //   - modo plan       → sandbox "read-only"
+//   - agente sin write, edit o bash en sus tools → "read-only"
 //   - el resto        → "workspace-write" (solo puede escribir dentro del proyecto)
 // Nuestros hooks y nuestras reglas de permisos NO se aplican aquí. Es el precio de
 // delegar el loop: lo verás en la UI, que muestra lo que hizo Codex, pero no lo decide.
@@ -108,7 +136,7 @@ import type {
   StreamRequest,
 } from '../core/provider.ts'
 import type { Task } from '../core/tasks.ts'
-import { errorMessage } from '../core/tools.ts'
+import { errorMessage, type ToolRegistry } from '../core/tools.ts'
 import { newId, userMessage, type Message, type Usage } from '../core/types.ts'
 import { transcript } from './claude-sdk.ts'
 
@@ -179,6 +207,7 @@ export type CodexAgentOptions = {
   cwd: string
   system: string
   permissions?: Permissions
+  tools?: ToolRegistry // las del agente: deciden el sandbox
   agentId?: string
   parentAgentId?: string
   messages?: Message[]
@@ -202,6 +231,10 @@ export class CodexAgent implements AgentRunner {
 
   enqueue(text: string): void {
     this.queued.push(text)
+  }
+
+  takeQueued(): string[] {
+    return this.queued.splice(0)
   }
 
   run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent> {
@@ -229,7 +262,7 @@ export class CodexAgent implements AgentRunner {
     while (prompt !== undefined) {
       const ok = await this.runTurn(prompt, ++turn, signal, emit)
       if (!ok) return
-      const queued = this.queued.splice(0)
+      const queued = this.takeQueued()
       prompt = queued.length ? queued.join('\n\n') : undefined
     }
     emit({ type: 'done', reason: 'completed' })
@@ -242,7 +275,11 @@ export class CodexAgent implements AgentRunner {
     signal: AbortSignal,
     emit: Emit,
   ): Promise<boolean> {
-    const readOnly = this.opts.permissions?.mode === 'plan'
+    // Un agente sin alguna de estas tools no puede escribir: Codex va en solo lectura
+    const { tools, permissions } = this.opts
+    const canWrite =
+      !tools || ['write', 'edit', 'bash'].every((name) => tools.get(name))
+    const readOnly = permissions?.mode === 'plan' || !canWrite
     const options = threadOptions(this.opts.model, this.opts.cwd, readOnly)
     const thread = this.threadId
       ? this.codex.resumeThread(this.threadId, options)
@@ -479,6 +516,7 @@ import type { ThreadEvent, ThreadOptions } from '@openai/codex-sdk'
 import { ConfigSchema } from '../core/config.ts'
 import type { AgentEvent } from '../core/events.ts'
 import { Permissions } from '../core/permissions.ts'
+import { ToolRegistry } from '../core/tools.ts'
 import { messageText } from '../core/types.ts'
 import { Harness } from '../harness.ts'
 import { CodexAgent, CodexProvider, type CodexClient } from './codex-sdk.ts'
@@ -687,12 +725,25 @@ test('con provider "codex" el harness usa el agente delegado', () => {
   })
   expect(h.agent).toBeInstanceOf(CodexAgent)
 })
+
+test('un agente sin write, edit o bash va en solo lectura', async () => {
+  const { client, calls } = fakeCodex([[{ type: 'turn.completed', usage }]])
+  const agent = new CodexAgent({
+    model: 'default',
+    cwd: '.',
+    system: 's',
+    tools: new ToolRegistry([]),
+    codex: client,
+  })
+  await Array.fromAsync(agent.run('hola', new AbortController().signal))
+  expect(calls[0]!.options.sandboxMode).toBe('read-only')
+})
 ````
 
 ## Comprueba
 
 ```bash
-bun test                       # 127 tests (con un cliente de Codex falso)
+bun test                       # 187 tests (con un cliente de Codex falso)
 bunx codex login               # login de Codex CLI con tu cuenta de ChatGPT
 bun src/cli.ts -p "lista los archivos de src" --provider codex
 bun run dev                    # y prueba /mode plan: Codex pasa a solo lectura
@@ -701,6 +752,7 @@ bun run dev                    # y prueba /mode plan: Codex pasa a solo lectura
 ## Para entender (y trampas)
 
 - **No lo he ejecutado contra Codex de verdad** (necesita tu login). El binario sí está comprobado (`codex --version`).
+- Un agente de solo lectura puede seguir **leyendo** y ejecutando comandos que no escriban: `read-only` limita lo que cambia, no lo que se ve.
 - El modelo `default` es el que tenga configurado Codex CLI en `~/.codex/config.toml`. Con `/model codex/gpt-5.2-codex` eliges otro.
 - Reflexión para terminar: un SDK de agente te da un agente completo muy rápido, pero te quita el control de lo que lo hace tuyo (permisos, hooks, tools propias). Por eso el núcleo de kyubi es tu propio loop y los SDKs de agente son adaptadores en los bordes.
 

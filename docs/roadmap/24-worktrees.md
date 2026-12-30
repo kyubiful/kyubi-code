@@ -1,4 +1,4 @@
-[← Paso 23](23-subagentes.md) · [Índice](../ROADMAP.md) · [Paso 25 →](25-claude-sdk.md)
+[← Paso 23](23-subagentes.md) · [Índice](../ROADMAP.md) · [Paso 24b →](24b-menu-modales.md)
 
 # Paso 24 — Git worktrees
 
@@ -1382,4 +1382,4 @@ bun src/cli.ts -w experimento
 
 ---
 
-[← Paso 23](23-subagentes.md) · [Índice](../ROADMAP.md) · [Paso 25 →](25-claude-sdk.md)
+[← Paso 23](23-subagentes.md) · [Índice](../ROADMAP.md) · [Paso 24b →](24b-menu-modales.md)
