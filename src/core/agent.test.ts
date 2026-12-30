@@ -197,3 +197,25 @@ test('tool_use → tool_result → texto: dos turnos', async () => {
     content: 'x',
   })
 })
+
+test('dos bloques de thinking seguidos no se mezclan', async () => {
+  const data = (n: number) => ({ provider: 'x', data: n })
+  const agent = makeAgent({
+    id: 'x',
+    models: () => [],
+    async *stream() {
+      yield { type: 'thinking_delta', text: 'uno' }
+      yield { type: 'thinking_end', providerData: data(1) }
+      yield { type: 'thinking_delta', text: 'dos' }
+      yield { type: 'thinking_end', providerData: data(2) }
+      yield { type: 'thinking_end', providerData: data(3) }
+      yield { type: 'done', stopReason: 'end_turn' }
+    },
+  })
+  await collect(agent.run('hola', signal()))
+  expect(agent.messages[1]!.content).toEqual([
+    { type: 'thinking', text: 'uno', providerData: data(1) },
+    { type: 'thinking', text: 'dos', providerData: data(2) },
+    { type: 'thinking', text: '', providerData: data(3) },
+  ])
+})

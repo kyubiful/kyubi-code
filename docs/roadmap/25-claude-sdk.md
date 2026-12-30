@@ -1887,7 +1887,7 @@ for (const schema of [
 ## Comprueba
 
 ```bash
-bun test                     # 191 tests (con mensajes del SDK simulados)
+bun test                     # 192 tests (con mensajes del SDK simulados)
 claude login                 # si no lo has hecho ya con Claude Code
 bun src/cli.ts -p "lee package.json y dime las dependencias" --provider claude
 bun run dev                  # y prueba /model claude/sonnet en mitad de una conversación

@@ -200,14 +200,16 @@ export class Agent implements AgentRunner {
             }
             case 'thinking_delta': {
               const last = blocks.at(-1)
-              if (last?.type === 'thinking') last.text += event.text
+              // Con providerData el bloque ya está cerrado: empieza otro
+              if (last?.type === 'thinking' && !last.providerData)
+                last.text += event.text
               else blocks.push({ type: 'thinking', text: event.text })
               emit(event)
               break
             }
             case 'thinking_end': {
               const last = blocks.at(-1)
-              if (last?.type === 'thinking')
+              if (last?.type === 'thinking' && !last.providerData)
                 last.providerData = event.providerData
               else {
                 blocks.push({
