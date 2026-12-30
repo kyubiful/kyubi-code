@@ -97,6 +97,43 @@ export function builtinCommands(): Command[] {
       },
     },
     {
+      name: 'agents',
+      aliases: ['agent'],
+      description: 'Elige el agente principal (tab alterna)',
+      argsHint: '[nombre]',
+      source: 'builtin',
+      async run({ args, harness, print, select }) {
+        const agents = harness.primaryAgents
+        let name = args
+        if (!name) {
+          if (!harness.picker) {
+            print(
+              agents
+                .map(
+                  (a) =>
+                    `${a.name === harness.agentName ? '❯' : ' '} ${a.name} - ${a.description}`,
+                )
+                .join('\n'),
+            )
+            return handled
+          }
+          const index = await select(
+            'Elegir agente',
+            agents.map((a) => ({
+              label: a.name,
+              description: a.description,
+              current: a.name === harness.agentName,
+            })),
+          )
+          if (index === null) return handled
+          name = agents[index]!.name
+        }
+        harness.switchAgent(name)
+        print(`Agente: ${harness.agentName}`)
+        return handled
+      },
+    },
+    {
       name: 'skills',
       description: 'Elige una skill',
       source: 'builtin',

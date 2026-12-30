@@ -12,6 +12,7 @@ import { kyubiHome, projectDir } from './paths'
 export const ConfigSchema = z.object({
   provider: z.string().default('openai'),
   model: z.string().optional(),
+  defaultAgent: z.string().optional(), // agente principal al arrancar
   permissions: z
     .object({
       mode: z.enum(['default', 'acceptEdits', 'plan']).default('default'),

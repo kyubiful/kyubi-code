@@ -9,7 +9,7 @@ import type { PermissionRequest } from '../core/permissions'
 import type { QuestionRequest } from '../core/questions'
 import type { Task } from '../core/tasks'
 import { formatTokens } from '../core/usage'
-import { Harness } from '../harness'
+import { Harness, type CreateOption } from '../harness'
 import { ChatItemView } from './components/chat-item'
 import { PermissionDialog } from './components/permission-dialog'
 import { QuestionDialog } from './components/question-dialog'
@@ -57,6 +57,14 @@ export function App(props: { harness: Harness; onExit: () => void }) {
   const [suggestions, setSuggestions] = createSignal<Command[]>([])
   const [cursor, setCursor] = createSignal(0) // fila elegida del menú de "/"
   const [model, setModel] = createSignal(currentModel())
+  const [agent, setAgent] = createSignal(harness.agentName)
+
+  // Lo que cambia al cambiar de agente o de modelo
+  function syncHeader() {
+    setAgent(harness.agentName)
+    setModel(currentModel())
+    setMode(harness.permissions.mode)
+  }
 
   let editor: TextareaRenderable | undefined
   let controller: AbortController | undefined
@@ -109,7 +117,7 @@ export function App(props: { harness: Harness; onExit: () => void }) {
             setTasks(event.tasks)
             break
           case 'session_loaded':
-            setModel(currentModel()) // /model cambia de agente
+            syncHeader() // /model y /agents redibujan
             setTasks(structuredClone(harness.tasks.tasks))
             setUsage('')
             break
@@ -196,6 +204,10 @@ export function App(props: { harness: Harness; onExit: () => void }) {
       const now = Date.now()
       if (now - lastEscape < 500) void runAgent('/rewind')
       lastEscape = now
+    } else if (key.name === 'tab' && !key.shift && !busy() && !dialog()) {
+      key.preventDefault()
+      for (const error of harness.cycleAgent()) add(notice(error, 'error'))
+      syncHeader()
     } else if (key.name === 'tab' && key.shift) {
       key.preventDefault()
       setMode(harness.cycleMode())
@@ -232,7 +244,7 @@ export function App(props: { harness: Harness; onExit: () => void }) {
   return (
     <box flexDirection="column" width="100%" height="100%" padding={1}>
       <text fg={theme.accent} flexShrink={0}>
-        kyubi · {model()} · {harness.cwd}
+        kyubi · {agent()} · {model()} · {harness.cwd}
       </text>
       <Logo />
 
@@ -337,7 +349,8 @@ export function App(props: { harness: Harness; onExit: () => void }) {
         flexShrink={0}
       >
         <text fg={mode() === 'default' ? theme.muted : theme.warning}>
-          {modeLabel()} (shift+tab) · ctrl+o detalles · ctrl+c salir
+          {modeLabel()} (shift+tab) · tab agente · ctrl+o detalles · ctrl+c
+          salir
         </text>
         <text fg={theme.muted}>{usage()}</text>
       </box>
@@ -345,11 +358,10 @@ export function App(props: { harness: Harness; onExit: () => void }) {
   )
 }
 
-export async function startTui(opts: { resume?: string } = {}): Promise<void> {
-  const harness = await Harness.create({
-    cwd: process.cwd(),
-    resume: opts.resume,
-  })
+export async function startTui(
+  opts: Omit<CreateOption, 'cwd'> = {},
+): Promise<void> {
+  const harness = await Harness.create({ ...opts, cwd: process.cwd() })
   let renderer: { destroy(): void } | undefined
   await render(
     () => {

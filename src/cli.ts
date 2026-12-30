@@ -10,6 +10,7 @@ const { values, positionals } = parseArgs({
     provider: { type: 'string' },
     model: { type: 'string', short: 'm' },
     mode: { type: 'string' },
+    agent: { type: 'string' },
     continue: { type: 'boolean', short: 'c' },
     resume: { type: 'string', short: 'r' },
     worktree: { type: 'string', short: 'w' },
@@ -29,6 +30,7 @@ if (values.help) {
       --provider <id>     Provider a usar (por defecto: el de la config)
   -m, --model <id>        Modelo a usar
       --mode <modo>       Modo de permisos: default, acceptEdits o plan
+      --agent <nombre>    Agente principal (por defecto: defaultAgent de la config)
   -c  --continue          Retoma la última sesión de este proyecto
   -r  --resume <id>       Retoma una sesión concreta (vale el comienzo del id)
   -w  --worktree <nombre> Trabaja en un git worktree aislado (.kyubi/worktrees/<nombre>)
@@ -81,6 +83,7 @@ try {
       provider: values.provider,
       model: values.model,
       mode: parseMode(values.mode),
+      agent: values.agent,
       interactive: !values['no-interactive'],
       resume,
     })
@@ -89,7 +92,15 @@ try {
     await import('@opentui/solid/preload')
     const { startTui } = await import('./ui/app.tsx')
 
-    await startTui({ resume })
+    await startTui({
+      resume,
+      agent: values.agent,
+      overrides: {
+        provider: values.provider,
+        model: values.model,
+        permissions: { mode: parseMode(values.mode) },
+      },
+    })
   }
 } catch (error) {
   console.error(`Error: ${error instanceof Error ? error.message : error}`)

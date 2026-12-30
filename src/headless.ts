@@ -12,6 +12,7 @@ export type HeadlessOptions = {
   model?: string
   mode?: PermissionMode
   interactive: boolean // false: las preguntas de permisos se deniegan solas
+  agent?: string // agente principal (--agent)
   resume?: string // id de la sesión o 'latest'
 }
 
@@ -24,6 +25,7 @@ export async function runHeadless(opts: HeadlessOptions): Promise<void> {
       permissions: { mode: opts.mode },
     },
     interactive: opts.interactive,
+    agent: opts.agent,
     resume: opts.resume,
   })
   const controller = new AbortController()

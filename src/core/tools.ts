@@ -94,6 +94,18 @@ export class ToolRegistry {
     return new ToolRegistry(this.list().filter(predicate))
   }
 
+  // Como filter, pero en vivo: ve las tools que se registren después (MCP).
+  // `map` permite cambiar alguna (p.ej. limitar los subagentes de `agent`)
+  view(
+    predicate: (tool: AnyTool) => boolean,
+    map: (tool: AnyTool) => AnyTool = (tool) => tool,
+  ): ToolRegistry {
+    const view = new ToolRegistry()
+    view.list = () => this.list().filter(predicate).map(map)
+    view.get = (name) => view.list().find((tool) => tool.name === name)
+    return view
+  }
+
   // Valida el input y ejecuta. Nunca lanza: los errores vuelven al modelo como texto,
   // para que pueda corregirse (el modelo se equivoca con los argumentos a menudo)
   async run(
@@ -101,7 +113,7 @@ export class ToolRegistry {
     input: unknown,
     ctx: ToolContext,
   ): Promise<ToolResult> {
-    const tool = this.tools.get(name)
+    const tool = this.get(name)
     if (!tool)
       return { content: `Error: la tool "${name} no existe`, isError: true }
 

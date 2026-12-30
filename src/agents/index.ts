@@ -15,6 +15,12 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { readMarkdownDir } from '../core/frontmatter'
 import { kyubiHome, projectRoot } from '../core/paths'
+import {
+  matchesRule,
+  parseRule,
+  permissionModes,
+  type PermissionMode,
+} from '../core/permissions'
 import { defineTool, type ToolContext } from '../core/tools'
 import type { AgentDefinition, AgentToolInput } from './types'
 
@@ -41,6 +47,20 @@ qué archivos has cambiado y cualquier cosa que deba saber.`,
   },
 ]
 
+const agentKeys = [
+  'name',
+  'description',
+  'mode',
+  'model',
+  'tools',
+  'permissionMode',
+  'isolation',
+  'color',
+]
+
+type AgentMode = NonNullable<AgentDefinition['mode']>
+const agentModes: AgentMode[] = ['subagent', 'primary', 'all']
+
 export async function loadAgents(cwd: string): Promise<AgentDefinition[]> {
   const agents = new Map(builtinAgents.map((agent) => [agent.name, agent]))
   const sources = [
@@ -52,16 +72,43 @@ export async function loadAgents(cwd: string): Promise<AgentDefinition[]> {
   ]
 
   for (const { dir, source } of sources) {
-    for (const file of await readMarkdownDir(dir)) {
+    for (const file of await readMarkdownDir(dir, '*.md', { strict: true })) {
       const { data, body } = file.frontmatter
       const name = String(data.name ?? file.name)
       // Un valor mal escrito no puede dejar al agente sin aislar en silencio
       if (data.isolation && data.isolation !== 'worktree')
         throw new Error(`Agente ${name}: isolation solo admite "worktree"`)
+      // Una clave mal escrita (Tools) o de otra herramienta (disallowedTools)
+      // dejaría al agente sin ese límite
+      const unknown = Object.keys(data).filter(
+        (key) => !agentKeys.includes(key),
+      )
+      if (unknown.length)
+        throw new Error(
+          `Agente ${name}: claves no admitidas: ${unknown.join(', ')}. Valen: ${agentKeys.join(', ')}`,
+        )
+      const mode = data.mode ?? 'subagent'
+      if (!agentModes.includes(mode as AgentMode))
+        throw new Error(`Agente ${name}: mode admite ${agentModes.join(', ')}`)
+      const permissionMode = data.permissionMode as PermissionMode | undefined
+      if (
+        permissionMode !== undefined &&
+        !permissionModes.includes(permissionMode)
+      )
+        throw new Error(
+          `Agente ${name}: permissionMode admite ${permissionModes.join(', ')}`,
+        )
+      if (permissionMode && mode === 'subagent')
+        throw new Error(
+          `Agente ${name}: permissionMode solo vale con mode primary o all`,
+        )
       agents.set(name, {
+        // Sin indicar, es un subagente
+        mode: data.mode as AgentMode | undefined,
+        permissionMode,
         name,
         description: String(data.description ?? ''),
-        tools: parseTools(data.tools),
+        tools: parseTools(data.tools, name),
         model: data.model ? String(data.model) : undefined,
         systemPrompt: body.trim(),
         isolation: data.isolation === 'worktree' ? 'worktree' : undefined,
@@ -72,15 +119,19 @@ export async function loadAgents(cwd: string): Promise<AgentDefinition[]> {
   return [...agents.values()]
 }
 
-// `tools` puede venir como lista YAML o como "read, grep, glob"
-function parseTools(value: unknown): string[] | undefined {
+// `tools` puede venir como lista YAML o como "read, grep, glob". Cualquier otra
+// cosa es un error: si se ignorase, el agente tendría todas las tools
+function parseTools(value: unknown, agent: string): string[] | undefined {
+  if (value === undefined) return undefined
   if (Array.isArray(value)) return value.map(String)
   if (typeof value === 'string')
     return value
-      .split(',')
+      .split(/,(?![^()]*\))/) // las comas de agent(a, b) no separan
       .map((tool) => tool.trim())
       .filter(Boolean)
-  return undefined
+  throw new Error(
+    `Agente ${agent}: tools debe ser una lista, como [read, grep]`,
+  )
 }
 
 export type RunSubagent = (
@@ -128,4 +179,50 @@ ${list}`,
       return run(definition, input, ctx)
     },
   })
+}
+
+// Qué deja usar la lista `tools` de un agente. "agent(explore)" limita a qué
+// subagentes puede delegar; "agent", a cualquiera
+export function agentToolRules(tools: string[]) {
+  const rules = tools.map(parseRule)
+  const delegations = rules.filter((rule) =>
+    matchesRule({ tool: rule.tool }, 'agent'),
+  )
+  return {
+    allows: (name: string) =>
+      rules.some((rule) => matchesRule({ tool: rule.tool }, name)),
+    // undefined = cualquier subagente
+    subagents: delegations.some((rule) => rule.pattern === undefined)
+      ? undefined
+      : delegations.flatMap((rule) =>
+          rule.pattern!.split(',').map((name) => name.trim()),
+        ),
+  }
+}
+
+// Solo existen a veces: con skills, con BRAVE_API_KEY, con subagentes o con el mock
+const optionalTools = ['skill', 'websearch', 'agent', 'echo']
+
+// Una tool mal escrita dejaría al agente sin ella sin avisar: mejor un error
+export function checkTools(
+  agent: AgentDefinition,
+  toolNames: string[],
+  subagentNames: string[],
+): void {
+  const invalid = (agent.tools ?? []).filter((entry) => {
+    const { tool, pattern } = parseRule(entry)
+    if (pattern !== undefined)
+      return (
+        tool !== 'agent' ||
+        !pattern.split(',').every((name) => subagentNames.includes(name.trim()))
+      )
+    // Las de MCP pueden no estar conectadas todavía
+    if (tool.startsWith('mcp__') || /^mcp.*\*/.test(tool)) return false
+    if (optionalTools.includes(tool)) return false
+    return !toolNames.some((name) => matchesRule({ tool }, name))
+  })
+  if (invalid.length)
+    throw new Error(
+      `Agente ${agent.name}: tools no válidas: ${invalid.join(', ')}. Disponibles: ${toolNames.join(', ')}; subagentes: ${subagentNames.join(', ')}`,
+    )
 }
