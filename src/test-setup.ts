@@ -5,3 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 process.env.KYUBI_HOME = mkdtempSync(join(tmpdir(), 'kyubi-home-'))
+
+// Abrir /model no debe consultar a los providers reales
+process.env.KYUBI_MODELS_REFRESH = 'off'

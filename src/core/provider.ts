@@ -8,6 +8,8 @@ export type ModelInfo = {
   contextWindow: number // Contexto total del modelo
   maxOutputTokens: number
   supportsThinking?: boolean
+  // API por la que se pide, en los providers con varias (copilot)
+  api?: 'messages' | 'responses' | 'chat'
 }
 
 // Lo que el provider recibe de cada tool: el schema ya convertido a JSON
@@ -39,6 +41,10 @@ export type ProviderEvent =
 export interface Provider {
   id: string
   models(): ModelInfo[]
+  // Lista fija: da los límites de un modelo que la lista del servicio ya no trae
+  fallbackModels?: ModelInfo[]
+  // Pregunta los modelos al servicio. Ver core/model-cache.ts
+  fetchModels?(signal: AbortSignal): Promise<ModelInfo[]>
   stream(req: StreamRequest, signal: AbortSignal): AsyncIterable<ProviderEvent>
 }
 
@@ -58,7 +64,8 @@ export class ProviderError extends Error {
 // Busca un modelo por id. Si no existe, devuelve uno genérico para no romper
 export function findModel(provider: Provider, id: string): ModelInfo {
   return (
-    provider.models().find((model) => model.id === id) ?? {
+    provider.models().find((model) => model.id === id) ??
+    provider.fallbackModels?.find((model) => model.id === id) ?? {
       id,
       name: id,
       contextWindow: 128_000,

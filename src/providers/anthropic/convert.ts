@@ -21,13 +21,14 @@ type StreamEvent = Anthropic.Beta.BetaRawMessageStreamEvent
 // bloques de tools sin declararlas, así que viajan como texto
 export function toAnthropicMessages(
   messages: Message[],
-  { toolBlocks = true } = {},
+  // `key`: de quién son los bloques de thinking que se pueden reenviar
+  { toolBlocks = true, key = PROVIDER_DATA_KEY } = {},
 ): MessageParam[] {
   const result: MessageParam[] = []
   for (const message of messages) {
     const content: BlockParam[] = []
     // Tras un fallback del servidor, el thinking anterior a él no se puede reenviar
-    const fallbackAt = message.content.findLastIndex(isFallback)
+    const fallbackAt = message.content.findLastIndex((b) => isFallback(b, key))
     for (const [index, block] of message.content.entries()) {
       if (block.type === 'thinking' && index < fallbackAt) continue
       switch (block.type) {
@@ -37,10 +38,7 @@ export function toAnthropicMessages(
           break
         case 'thinking':
           // El bloque se reenvía tal cual, con su firma. Los de otros providers no sirven.
-          if (
-            toolBlocks &&
-            block.providerData?.provider === PROVIDER_DATA_KEY
-          ) {
+          if (toolBlocks && block.providerData?.provider === key) {
             content.push(block.providerData.data as BlockParam)
           }
           break
@@ -91,10 +89,10 @@ export function toAnthropicMessages(
   return result
 }
 
-function isFallback(block: Message['content'][number]): boolean {
+function isFallback(block: Message['content'][number], key: string): boolean {
   return (
     block.type === 'thinking' &&
-    block.providerData?.provider === PROVIDER_DATA_KEY &&
+    block.providerData?.provider === key &&
     (block.providerData.data as { type?: string }).type === 'fallback'
   )
 }
@@ -132,6 +130,8 @@ export class AnthropicStreamMapper {
   private blocks = new Map<number, OpenBlock>()
   private toolUses: ProviderEvent[] = []
   private usage: Usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+
+  constructor(private key: string = PROVIDER_DATA_KEY) {}
 
   map(event: StreamEvent): ProviderEvent[] {
     switch (event.type) {
@@ -206,7 +206,7 @@ export class AnthropicStreamMapper {
           return [
             {
               type: 'thinking_end',
-              providerData: { provider: PROVIDER_DATA_KEY, data },
+              providerData: { provider: this.key, data },
             },
           ]
         }
@@ -215,7 +215,7 @@ export class AnthropicStreamMapper {
           return [
             {
               type: 'thinking_end',
-              providerData: { provider: PROVIDER_DATA_KEY, data },
+              providerData: { provider: this.key, data },
             },
           ]
         }
@@ -225,7 +225,7 @@ export class AnthropicStreamMapper {
           return [
             {
               type: 'thinking_end',
-              providerData: { provider: PROVIDER_DATA_KEY, data: open.data },
+              providerData: { provider: this.key, data: open.data },
             },
           ]
         }

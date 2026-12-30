@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { refreshModels } from '../../core/model-cache.ts'
 import { getCredential, setCredential } from '../../core/auth-store.ts'
 import { Agent } from '../../core/agent.ts'
 import { ToolRegistry } from '../../core/tools.ts'
 import { echoTool } from '../../tools/echo.ts'
 import { getCopilotToken, login } from './auth.ts'
 import { ChatStreamMapper, toChatMessages } from './convert.ts'
-import { CopilotProvider, listModels } from './index.ts'
+import { CopilotProvider } from './index.ts'
 
 // Un servidor local hace de github.com, api.github.com y api.githubcopilot.com
 let polls = 0
@@ -143,7 +144,13 @@ test('device flow: muestra el código, espera la aprobación y guarda los tokens
     accessToken: 'copilot_tok',
     refreshToken: 'gho_github',
   })
-  expect(await listModels()).toEqual(['gpt-4.1'])
+  const models = await new CopilotProvider().fetchModels(
+    AbortSignal.timeout(2000),
+  )
+  expect(models.map((m) => [m.id, m.api])).toEqual([
+    ['gpt-4.1', 'chat'],
+    ['gpt-6-sol', 'responses'],
+  ])
 })
 
 test('el agent loop funciona con Chat Completions (tool call a trozos)', async () => {
@@ -321,7 +328,7 @@ test('un fallo temporal al renovar el token es reintentable', async () => {
   }
 })
 
-test('si no se puede listar los modelos, el login no falla', async () => {
+test('si no se puede listar los modelos, no lanza', async () => {
   const previous = process.env.KYUBI_COPILOT_API_URL
   const broken = Bun.serve({ port: 0, fetch: () => new Response('<html>') })
   process.env.KYUBI_COPILOT_API_URL = broken.url.origin
@@ -332,7 +339,7 @@ test('si no se puede listar los modelos, el login no falla', async () => {
       refreshToken: 'g',
       expiresAt: Date.now() + 3600_000,
     })
-    expect(await listModels()).toEqual([])
+    expect(await refreshModels(new CopilotProvider())).toBe(false)
   } finally {
     process.env.KYUBI_COPILOT_API_URL = previous
     broken.stop(true)

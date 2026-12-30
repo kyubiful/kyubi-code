@@ -1,4 +1,6 @@
 // Provider de OpenAI usando la suscripción de ChatGPT (backend de Codex).
+import { getCredential } from '../../core/auth-store.ts'
+import { cachedModels } from '../../core/model-cache.ts'
 import type {
   ModelInfo,
   Provider,
@@ -7,7 +9,7 @@ import type {
 } from '../../core/provider.ts'
 import { ProviderError } from '../../core/provider.ts'
 import { parseSSE } from '../sse.ts'
-import { getAccessToken } from './auth.ts'
+import { AUTH_KEY, getAccessToken } from './auth.ts'
 import {
   ResponsesStreamMapper,
   toResponsesInput,
@@ -16,6 +18,10 @@ import {
 } from './convert.ts'
 
 const ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses'
+// El backend filtra la lista por versión de Codex CLI: con una antigua faltan
+// modelos o llega vacía. Súbela si no aparecen los nuevos
+const CLIENT_VERSION = '0.180.0'
+const MODELS_ENDPOINT = `https://chatgpt.com/backend-api/codex/models?client_version=${CLIENT_VERSION}`
 
 // Los nombres cambian con el tiempo: revisa los que ofrece Codex CLI (/model)
 // y añade o quita aquí. Con --model puedes usar cualquier otro id.
@@ -82,8 +88,44 @@ const MODELS: ModelInfo[] = [
 export class OpenAIProvider implements Provider {
   readonly id = 'openai'
 
+  readonly fallbackModels = MODELS
+
   models(): ModelInfo[] {
-    return MODELS
+    return cachedModels('openai', MODELS)
+  }
+
+  // API privada, la que usa el selector de Codex CLI
+  async fetchModels(signal: AbortSignal): Promise<ModelInfo[]> {
+    // No se renueva el token aquí: rota, y en segundo plano podría chocar con un
+    // turno en curso. Si ha caducado, la lista se pedirá más adelante
+    const auth = await getCredential(AUTH_KEY)
+    if (auth?.type !== 'oauth' || auth.expiresAt <= Date.now()) return []
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${auth.accessToken}`,
+      originator: 'codex_cli_rs',
+    }
+    if (auth.accountId) headers['chatgpt-account-id'] = auth.accountId
+    const res = await fetch(MODELS_ENDPOINT, { headers, signal })
+    if (!res.ok) throw toProviderError(res.status, await res.text())
+    const data = (await res.json()) as {
+      models: {
+        slug: string
+        display_name?: string
+        visibility?: string
+        priority?: number
+        context_window?: number
+      }[]
+    }
+    return data.models
+      .filter((m) => m.visibility === 'list')
+      .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
+      .map((m) => ({
+        id: m.slug,
+        name: m.display_name ?? m.slug,
+        contextWindow: m.context_window ?? 272_000,
+        maxOutputTokens: 128_000, // la lista no lo indica
+        supportsThinking: true,
+      }))
   }
 
   async *stream(

@@ -22,8 +22,12 @@ export const endpoints = () => ({
   github: process.env.KYUBI_COPILOT_GITHUB_URL ?? 'https://github.com',
   githubApi:
     process.env.KYUBI_COPILOT_GITHUB_API_URL ?? 'https://api.github.com',
-  copilot: process.env.KYUBI_COPILOT_API_URL ?? 'https://api.githubcopilot.com',
+  copilot: process.env.KYUBI_COPILOT_API_URL, // si no, la de la cuenta
 })
+
+export const apiUrl = (credential: { apiUrl?: string }) =>
+  // "||": una URL vacía haría que el SDK de Anthropic usara la suya
+  endpoints().copilot || credential.apiUrl || 'https://api.githubcopilot.com'
 
 // Copilot solo responde a clientes que se identifican como un editor conocido.
 // Estos valores cambian con las versiones del plugin oficial.
@@ -88,7 +92,9 @@ export async function login(
 }
 
 // Token de Copilot válido, renovándolo si está a punto de caducar
-export async function getCopilotToken(): Promise<OAuthCredential> {
+export async function getCopilotToken(
+  signal?: AbortSignal,
+): Promise<OAuthCredential> {
   const credential = await getCredential(AUTH_KEY)
   if (credential?.type !== 'oauth') {
     throw new ProviderError(
@@ -98,16 +104,20 @@ export async function getCopilotToken(): Promise<OAuthCredential> {
     )
   }
   if (credential.expiresAt - Date.now() > 60_000) return credential
-  const renewed = await exchange(credential.refreshToken)
+  const renewed = await exchange(credential.refreshToken, signal)
   await setCredential(AUTH_KEY, renewed)
   return renewed
 }
 
 // Token de GitHub → token de Copilot
-async function exchange(githubToken: string): Promise<OAuthCredential> {
+async function exchange(
+  githubToken: string,
+  signal?: AbortSignal,
+): Promise<OAuthCredential> {
   let res: Response
   try {
     res = await fetch(`${endpoints().githubApi}/copilot_internal/v2/token`, {
+      signal,
       headers: {
         ...EDITOR_HEADERS,
         accept: 'application/json',
@@ -132,12 +142,18 @@ async function exchange(githubToken: string): Promise<OAuthCredential> {
       false,
     )
   }
-  const data = (await res.json()) as { token: string; expires_at: number }
+  const data = (await res.json()) as {
+    token: string
+    expires_at: number
+    endpoints?: { api?: string }
+  }
   return {
     type: 'oauth',
     accessToken: data.token,
     refreshToken: githubToken,
     expiresAt: data.expires_at * 1000,
+    // Business y Enterprise usan otra URL
+    apiUrl: data.endpoints?.api?.replace(/\/+$/, ''),
   }
 }
 

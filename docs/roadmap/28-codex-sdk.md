@@ -746,7 +746,7 @@ test('un agente sin write, edit o bash va en solo lectura', async () => {
 ## Comprueba
 
 ```bash
-bun test                       # 223 tests (con un cliente de Codex falso)
+bun test                       # 254 tests (con un cliente de Codex falso)
 bunx codex login               # login de Codex CLI con tu cuenta de ChatGPT
 bun src/cli.ts -p "lista los archivos de src" --provider codex
 bun run dev                    # y prueba /mode plan: Codex pasa a solo lectura

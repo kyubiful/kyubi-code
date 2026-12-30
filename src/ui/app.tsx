@@ -3,6 +3,8 @@
 import { SyntaxStyle, type TextareaRenderable } from '@opentui/core'
 import { render, useKeyboard, useRenderer } from '@opentui/solid'
 import { createSignal, For, Index, Show } from 'solid-js'
+import { refreshAllModels } from '../core/model-cache'
+import { createProvider, providerIds } from '../providers/index'
 import type { Command } from '../commands/types.ts'
 import type { SelectRequest } from '../core/events'
 import type { PermissionRequest } from '../core/permissions'
@@ -362,6 +364,10 @@ export async function startTui(
   opts: Omit<CreateOption, 'cwd'> = {},
 ): Promise<void> {
   const harness = await Harness.create({ ...opts, cwd: process.cwd() })
+  // Sin esperar: la TUI se abre ya y las listas llegan en segundo plano
+  void refreshAllModels(
+    providerIds.filter((id) => id !== 'mock').map(createProvider),
+  )
   let renderer: { destroy(): void } | undefined
   await render(
     () => {

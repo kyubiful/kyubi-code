@@ -1,4 +1,5 @@
 // Registro de providers: el resto del código pide un provider por su id.
+import { forgetModels, refreshModels } from '../core/model-cache.ts'
 import type { Provider } from '../core/provider.ts'
 import { AnthropicProvider } from './anthropic/index.ts'
 import { ClaudeSdkProvider } from './claude-sdk.ts'
@@ -33,7 +34,7 @@ export function createProvider(id: string): Provider {
   }
 }
 
-// Login/logout por provider (`kyubi login openai`)
+// Login por provider (`kyubi login openai`). Después pide sus modelos
 export async function loginProvider(
   id: string,
   print: (text: string) => void = console.log,
@@ -41,22 +42,21 @@ export async function loginProvider(
   switch (id) {
     case 'openai': {
       const { login } = await import('./openai/auth.ts')
-      return login(print)
+      await login(print)
+      break
     }
     case 'anthropic': {
       const { login } = await import('./anthropic/index.ts')
-      return login(print)
+      await login(print)
+      break
     }
     case 'copilot': {
       const { login } = await import('./copilot/auth.ts')
-      const { listModels } = await import('./copilot/index.ts')
       await login(print)
-      const models = await listModels()
-      if (models.length)
-        print(`Modelos disponibles en tu plan:\n  ${models.join('\n  ')}`)
-      return
+      break
     }
     case 'claude':
+      await forgetModels(id)
       // El Agent SDK usa las credenciales de Claude Code
       print(
         'Claude usa el login de Claude Code. Ejecuta en la terminal: claude login',
@@ -64,5 +64,12 @@ export async function loginProvider(
       return
     default:
       throw new Error(`El provider "${id}" no tiene login`)
+  }
+  // La lista anterior podía ser de otra cuenta
+  await forgetModels(id)
+  const provider = createProvider(id)
+  if (await refreshModels(provider)) {
+    const ids = provider.models().map((m) => m.id)
+    print(`Modelos disponibles:\n  ${ids.join('\n  ')}`)
   }
 }

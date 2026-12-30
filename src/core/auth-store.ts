@@ -1,6 +1,7 @@
 // Credenciales guardadas en ~/.kyubi/auth.json (con permisos 600: solo tu usuario)
-import { chmod, mkdir } from 'node:fs/promises'
+import { chmod, mkdir, realpath, rename } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { Mutex } from './mutex'
 import { kyubiHome } from './paths'
 
 export type Credential =
@@ -10,6 +11,7 @@ export type Credential =
       refreshToken: string
       expiresAt: number // epoch ms
       accountId?: string
+      apiUrl?: string // URL de la API que corresponde a la cuenta (copilot)
     }
   | { type: 'api'; key: string }
 
@@ -25,11 +27,19 @@ async function readAll(): Promise<AuthFile> {
 }
 
 async function writeAll(data: AuthFile): Promise<void> {
-  const path = authPath()
-  await mkdir(dirname(path), { recursive: true })
-  await Bun.write(path, JSON.stringify(data, null, 2))
-  await chmod(path, 0o600)
+  await mkdir(dirname(authPath()), { recursive: true })
+  // Si es un enlace (dotfiles), se escribe en su destino y no se reemplaza
+  const path = await realpath(authPath()).catch(() => authPath())
+  // Se escribe aparte y se renombra: quien lea a la vez nunca ve medio fichero
+  const temp = `${path}.${process.pid}.tmp`
+  await Bun.write(temp, JSON.stringify(data, null, 2), { mode: 0o600 })
+  await chmod(temp, 0o600)
+  await rename(temp, path)
 }
+
+// Cada cambio lee y reescribe el fichero entero: de uno en uno, para que dos
+// renovaciones de token simultáneas no se pisen
+const writes = new Mutex()
 
 export async function getCredential(
   provider: string,
@@ -38,13 +48,17 @@ export async function getCredential(
 }
 
 export async function setCredential(provider: string, credential: Credential) {
-  await writeAll({ ...(await readAll()), [provider]: credential })
+  await writes.run(async () =>
+    writeAll({ ...(await readAll()), [provider]: credential }),
+  )
 }
 
 export async function removeCredential(provider: string): Promise<boolean> {
-  const data = await readAll()
-  if (!(provider in data)) return false
-  delete data[provider]
-  await writeAll(data)
-  return true
+  return writes.run(async () => {
+    const data = await readAll()
+    if (!(provider in data)) return false
+    delete data[provider]
+    await writeAll(data)
+    return true
+  })
 }
