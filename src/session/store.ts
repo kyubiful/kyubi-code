@@ -134,8 +134,10 @@ export class SessionStore {
       parentSessionId: this.id,
     })
     for (const entry of this.branch(uptoId)) {
-      if (entry.type !== 'rewind')
-        forked.write({ ...entry, parentId: forked.leafId })
+      // La sesión del provider no se copia: la compartirían original y fork
+      if (entry.type === 'rewind') continue
+      if (entry.type === 'meta' && entry.key === 'provider_session') continue
+      forked.write({ ...entry, parentId: forked.leafId })
     }
     return forked
   }
@@ -146,6 +148,22 @@ export class SessionStore {
       (e) => e.type === 'meta' && e.key === 'agent',
     )
     return meta?.type === 'meta' ? String(meta.value) : undefined
+  }
+
+  // Id de la sesión del lado del provider (Claude Agent SDK). Solo vale si desde que
+  // se anotó la conversación no ha cambiado por otro lado (rewind, compaction o
+  // turnos con otro modelo): en ese caso el provider no la conoce entera
+  providerSession(provider: string): string | undefined {
+    const last = this.branch().findLast(
+      (e) =>
+        e.type === 'message' ||
+        e.type === 'compaction' ||
+        e.type === 'rewind' ||
+        (e.type === 'meta' &&
+          e.key === 'provider_session' &&
+          (e.value as { provider?: string })?.provider === provider),
+    )
+    return last?.type === 'meta' ? (last.value as { id: string }).id : undefined
   }
 
   // Título del último `meta` de tipo title (generado o puesto con /rename)
