@@ -14,7 +14,7 @@ import { builtinCommands } from './commands/builtin'
 import { loadCustomCommands } from './commands/custom'
 import { CommandRegistry, parseCommand } from './commands/index'
 import type { Command } from './commands/types'
-import { Agent, type Compacted } from './core/agent'
+import { Agent, type Compacted, type AgentRunner } from './core/agent'
 import { Channel } from './core/channel'
 import {
   configPaths,
@@ -40,7 +40,11 @@ import { ToolRegistry, errorMessage, type ToolContext } from './core/tools'
 import { messageText, newId, type Message, type Usage } from './core/types'
 import { UsageTracker } from './core/usage'
 import { HookRunner } from './hooks/runner'
-import { McpManager } from './mcp/manager.ts'
+import { McpManager } from './mcp/manager'
+import {
+  ClaudeSdkAgent,
+  PROVIDER_ID as CLAUDE_ID,
+} from './providers/claude-sdk'
 import { createProvider } from './providers'
 import {
   loadSkills,
@@ -62,6 +66,22 @@ import { questionTool } from './tools/question'
 import { taskTools } from './tools/tasks'
 import { worktreeTools } from './tools/worktree'
 import { webTools } from './tools/web'
+
+type RunnerOptions = {
+  provider: Provider // cada agente puede usar el suyo
+  model: string
+  tools: ToolRegistry
+  system: string
+  cwd: string
+  sessionId: string
+  messages?: Message[]
+  sdkSessionId?: string
+  agentId?: string
+  parentAgentId?: string
+  hooks?: HookRunner // los del un worktree
+  protectedRoot?: string
+  main: boolean // Agente principal (los subagentes no tienen recordatorios ni compaction)
+}
 
 export type HarnessOptions = {
   config: Config
@@ -108,7 +128,7 @@ export class Harness {
   // Cambian con /model y /clear y /resume
   provider: Provider
   model: ModelInfo
-  agent: Agent
+  agent: AgentRunner
   session: SessionStore
   private lastMessageId: string | null = null
   // Worktree en el que se ha entrado durante la conversación
@@ -178,7 +198,10 @@ export class Harness {
     const result = await this.hooks.run({ event: 'SessionStart', source })
     if (result.additionalContext) {
       this.system += `\n\n# Contexto de los hooks\n\n${result.additionalContext}`
-      this.agent = this.createAgent(this.agent.messages)
+      this.agent = this.createAgent(
+        this.agent.messages,
+        this.session.providerSession(CLAUDE_ID),
+      )
     }
   }
 
@@ -223,7 +246,10 @@ export class Harness {
     ])
     this.session = opts.session ?? SessionStore.create(this.cwd)
     this.tasks.tasks = this.session.tasks()
-    this.agent = this.createAgent(this.session.messages())
+    this.agent = this.createAgent(
+      this.session.messages(),
+      this.session.providerSession(CLAUDE_ID),
+    )
 
     for (const tool of worktreeTools(
       (name) => this.enterWorktree(name),
@@ -265,7 +291,10 @@ export class Harness {
         this.model = this.baseModel!.model
       }
       if (opts.flags?.mode) this.permissions.mode = this.baseMode!
-      this.agent = this.createAgent(this.agent.messages)
+      this.agent = this.createAgent(
+        this.agent.messages,
+        this.session.providerSession(CLAUDE_ID),
+      )
     }
   }
 
@@ -380,7 +409,7 @@ export class Harness {
     }
     this.worktree = await createWorktree(this.cwd, name)
     const { path, branch, main } = this.worktree
-    this.agent.moveTo(path, main, this.hooksFor(path))
+    this.agent.moveTo?.(path, main, this.hooksFor(path))
     return `Ahora trabajas en ${path} (rama ${branch}). Usa rutas relativas o de esta carpeta.`
   }
 
@@ -393,7 +422,7 @@ export class Harness {
       `kyubi: cambios de ${worktree.name}`,
     )
     this.worktree = undefined
-    this.agent.moveTo(this.cwd, undefined, this.hooks)
+    this.agent.moveTo?.(this.cwd, undefined, this.hooks)
     if (!changed) {
       return removeWorktree(worktree)
         ? `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
@@ -441,7 +470,7 @@ export class Harness {
 
     session.append({ type: 'meta', key: 'title', value: input.description })
 
-    const agent = new Agent({
+    const agent = this.newRunner({
       provider: chosen.provider,
       model: chosen.model.id,
       tools,
@@ -450,11 +479,10 @@ export class Harness {
       agentId: `${definition.name}-${newId().slice(0, 6)}`,
       parentAgentId: ctx.agentId,
       sessionId: session.id,
-      permissions: this.permissions,
       // En un worktree, los hooks actúan sobre él y las tools no pueden escribir en el repo principal
       hooks: this.hooksFor(cwd),
       protectedRoot: worktree?.main ?? ctx.protectedRoot,
-      dialogs: this.dialogs,
+      main: false,
     })
 
     let turns = 0
@@ -553,9 +581,10 @@ export class Harness {
     )
   }
 
-  private createAgent(messages: Message[]): Agent {
+  // `sdkSessionId`: al retomar una sesión de Claude, la del lado del SDK
+  private createAgent(messages: Message[], sdkSessionId?: string): AgentRunner {
     const rules = this.profile?.tools && agentToolRules(this.profile.tools)
-    return new Agent({
+    return this.newRunner({
       provider: this.provider,
       model: this.model.id,
       tools: rules
@@ -572,14 +601,36 @@ export class Harness {
         : this.system,
       cwd: this.workdir,
       sessionId: this.session.id,
-      permissions: this.permissions,
       hooks: this.hooksFor(this.workdir),
       protectedRoot: this.worktree?.main,
-      dialogs: this.dialogs,
-      reminder: () => this.tasks.reminder(),
-      maybeCompact: (messages, lastUsage, signal) =>
-        this.maybeCompact(messages, lastUsage, signal),
       messages,
+      sdkSessionId,
+      main: true,
+    })
+  }
+
+  // Crea el agente adecuado para el provider: nuestro loop o el delegado de Claude
+  private newRunner(opts: RunnerOptions): AgentRunner {
+    const shared = {
+      permissions: this.permissions,
+      hooks: opts.hooks ?? this.hooks,
+      dialogs: this.dialogs,
+    }
+
+    if (opts.provider.id === CLAUDE_ID) {
+      // El SDK hace su propia compaction: no le pasamos maybeCompact
+      return new ClaudeSdkAgent({ ...opts, ...shared })
+    }
+
+    return new Agent({
+      ...opts,
+      ...shared,
+      // El recordatorio de tareas y la compaction automática, solo en el principal
+      reminder: opts.main ? () => this.tasks.reminder() : undefined,
+      maybeCompact: opts.main
+        ? (messages, lastUsage, signal) =>
+            this.maybeCompact(messages, lastUsage, signal)
+        : undefined,
     })
   }
 
@@ -621,7 +672,10 @@ export class Harness {
     this.session = session
     this.tasks.tasks = session.tasks()
     this.usage.reset()
-    this.agent = this.createAgent(session.messages())
+    this.agent = this.createAgent(
+      session.messages(),
+      session.providerSession(CLAUDE_ID),
+    )
   }
 
   // Lo que pasa cuando el usuario envía un mensaje
@@ -706,6 +760,13 @@ export class Harness {
         break
       case 'tasks_updated':
         this.session.append({ type: 'tasks', tasks: event.tasks })
+        break
+      case 'provider_session':
+        this.session.append({
+          type: 'meta',
+          key: 'provider_session',
+          value: { provider: event.provider, id: event.id },
+        })
         break
       case 'compaction':
         this.session.append({

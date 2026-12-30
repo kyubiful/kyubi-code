@@ -82,3 +82,77 @@ test('el harness guarda la conversación y --continue la retoma', async () => {
   expect(h2.agent.messages).toEqual(h1.agent.messages)
   expect(h2.session.id).toBe(h1.session.id)
 })
+
+// Una conversación que el SDK de Claude conoce entera
+function claudeSession() {
+  const store = SessionStore.create(dir)
+  const first = userMessage('uno')
+  store.append({ type: 'message', message: first })
+  const second = userMessage('dos')
+  store.append({ type: 'message', message: second })
+  store.append({
+    type: 'meta',
+    key: 'provider_session',
+    value: { provider: 'claude', id: 'sdk-1' },
+  })
+  return { store }
+}
+
+test('la sesión del provider sigue valiendo si la conversación no ha cambiado', () => {
+  const { store } = claudeSession()
+  store.append({ type: 'meta', key: 'title', value: 'título' })
+  store.append({
+    type: 'usage',
+    usage: { inputTokens: 1, outputTokens: 1 },
+    model: 'm',
+  })
+  expect(store.providerSession('claude')).toBe('sdk-1')
+  expect(store.providerSession('otro')).toBeUndefined()
+})
+
+test('la sesión del provider no vale si hay mensajes que no conoce', () => {
+  const { store } = claudeSession()
+  store.append({ type: 'message', message: userMessage('con otro modelo') })
+  expect(store.providerSession('claude')).toBeUndefined()
+})
+
+test('la sesión del provider no vale después de un rewind', () => {
+  const { store } = claudeSession()
+  const third = userMessage('tres')
+  store.append({ type: 'message', message: third })
+  const target = store.branch().find((e) => e.id === third.id)!
+  store.append({ type: 'rewind' }, target.parentId)
+  expect(store.providerSession('claude')).toBeUndefined()
+})
+
+test('la sesión del provider no vale después de una compaction', () => {
+  const { store } = claudeSession()
+  store.append({
+    type: 'compaction',
+    summary: 'resumen',
+    summaryId: 's',
+    firstKeptId: null,
+  })
+  expect(store.providerSession('claude')).toBeUndefined()
+})
+
+test('un fork no comparte la sesión del provider con la original', () => {
+  const { store } = claudeSession()
+  expect(store.fork().providerSession('claude')).toBeUndefined()
+  expect(store.providerSession('claude')).toBe('sdk-1')
+})
+
+test('tras un rewind al primer mensaje, reabrir no recupera la sesión del SDK', async () => {
+  const store = SessionStore.create(dir)
+  store.append({ type: 'message', message: userMessage('uno') })
+  store.append({
+    type: 'meta',
+    key: 'provider_session',
+    value: { provider: 'claude', id: 'sdk-1' },
+  })
+  store.append({ type: 'rewind' }, null)
+  await store.flush()
+  const reopened = await SessionStore.open(store.path)
+  expect(reopened.providerSession('claude')).toBeUndefined()
+  expect(reopened.messages()).toEqual([])
+})

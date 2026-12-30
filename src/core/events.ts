@@ -37,6 +37,7 @@ export type AgentEventBody =
       firstKeptId: string | null
       tokensBefore: number
     }
+  | { type: 'provider_session'; provider: string; id: string } // sesión del lado del provider
   | { type: 'file_changed'; change: FileChange } // write/edit: se guarda como checkpoint
   | { type: 'select_request'; request: SelectRequest } // un /comando pide elegir algo
   | { type: 'prefill'; text: string } // un /comando deja texto en la caja
