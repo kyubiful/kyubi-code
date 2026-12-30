@@ -3,6 +3,7 @@ import { configPaths } from '../core/config'
 import type { PermissionMode } from '../core/permissions'
 import { messageText } from '../core/types'
 import { createProvider, providerIds } from '../providers/index'
+import { refreshStaleModels } from '../core/model-cache'
 import { resolve } from 'node:path'
 import { checkpointsAfter, type RewindMode } from '../session/checkpoints'
 import { deleteSession, exportMarkdown, listSessions } from '../session/manager'
@@ -59,6 +60,7 @@ export function builtinCommands(): Command[] {
               .filter((id) => id !== 'mock' && id !== harness.provider.id)
               .map(createProvider),
           ]
+          await refreshStaleModels(providers)
           const choices = providers.flatMap((provider) =>
             provider.models().map((model) => ({ provider, model })),
           )
@@ -80,6 +82,7 @@ export function builtinCommands(): Command[] {
           return handled
         }
         if (!args) {
+          await refreshStaleModels([harness.provider])
           const models = harness.provider
             .models()
             .map(

@@ -1,5 +1,6 @@
 // Claude con API key (Messages API), usando NUESTRO agent loop.
 // Necesita ANTHROPIC_API_KEY, `kyubi login anthropic`, o un perfil de `ant auth login`.
+import { cachedModels } from '../../core/model-cache.ts'
 import Anthropic from '@anthropic-ai/sdk'
 import { createInterface } from 'node:readline/promises'
 import { getCredential, setCredential } from '../../core/auth-store.ts'
@@ -44,8 +45,28 @@ const MODELS: ModelInfo[] = [
 
 export class AnthropicProvider implements Provider {
   readonly id = 'anthropic'
+  readonly fallbackModels = MODELS
+
   models(): ModelInfo[] {
-    return MODELS
+    return cachedModels(AUTH_KEY, MODELS)
+  }
+
+  // Solo los que admiten lo que enviamos (razonamiento adaptativo)
+  async fetchModels(signal: AbortSignal): Promise<ModelInfo[]> {
+    const client = await this.getClient()
+    const models: ModelInfo[] = []
+    for await (const model of client.models.list({}, { signal })) {
+      const adaptive = model.capabilities?.thinking.types.adaptive.supported
+      if (model.lifecycle === 'retired' || adaptive === false) continue
+      models.push({
+        id: model.id,
+        name: model.display_name,
+        contextWindow: model.max_input_tokens ?? 200_000,
+        maxOutputTokens: model.max_tokens ?? 64_000,
+        supportsThinking: true,
+      })
+    }
+    return models
   }
 
   async *stream(

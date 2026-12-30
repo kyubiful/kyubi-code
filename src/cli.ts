@@ -59,6 +59,8 @@ try {
     if (!arg) throw new Error('Uso: kyubi logout <provider>')
     const { removeCredential } = await import('./core/auth-store')
     const removed = await removeCredential(arg)
+    const { forgetModels } = await import('./core/model-cache')
+    await forgetModels(arg)
     console.log(
       removed ? `Sesión cerrada en ${arg}` : `No había sesión en ${arg}`,
     )

@@ -3,6 +3,7 @@
 //
 // Ojo: no es una API pública documentada. Las cabeceras imitan al plugin oficial
 // de VS Code (ver EDITOR_HEADERS) y pueden dejar de funcionar si GitHub las cambia.
+import { cachedModels } from '../../core/model-cache.ts'
 import type {
   ModelInfo,
   Provider,
@@ -32,8 +33,56 @@ const MODELS: ModelInfo[] = [
 export class CopilotProvider implements Provider {
   readonly id = 'copilot'
 
+  readonly fallbackModels = MODELS
+
   models(): ModelInfo[] {
-    return MODELS
+    return cachedModels('copilot', MODELS)
+  }
+
+  // Los que permite tu plan y admiten /chat/completions
+  async fetchModels(signal: AbortSignal): Promise<ModelInfo[]> {
+    const { accessToken } = await getCopilotToken(signal)
+    const res = await fetch(`${endpoints().copilot}/models`, {
+      headers: { ...EDITOR_HEADERS, authorization: `Bearer ${accessToken}` },
+      signal,
+    })
+    if (!res.ok) throw toProviderError(res.status, await res.text())
+    const data = (await res.json()) as {
+      data: {
+        id: string
+        name?: string
+        model_picker_enabled?: boolean
+        capabilities?: {
+          type?: string
+          limits?: {
+            max_prompt_tokens?: number
+            max_context_window_tokens?: number
+            max_output_tokens?: number
+          }
+        }
+        supported_endpoints?: string[]
+      }[]
+    }
+    return data.data
+      .filter(
+        (m) =>
+          m.model_picker_enabled &&
+          m.capabilities?.type !== 'embeddings' &&
+          // Sin el campo, se asume que admite /chat/completions
+          (m.supported_endpoints?.includes('/chat/completions') ?? true),
+      )
+      .map((m) => {
+        const limits = m.capabilities?.limits
+        return {
+          id: m.id,
+          name: m.name ?? m.id,
+          contextWindow:
+            limits?.max_prompt_tokens ??
+            limits?.max_context_window_tokens ??
+            128_000,
+          maxOutputTokens: limits?.max_output_tokens ?? 16_000,
+        }
+      })
   }
 
   async *stream(
@@ -93,37 +142,6 @@ export class CopilotProvider implements Provider {
       throw new ProviderError(`Error de red: ${error}`, 'network', true)
     }
     yield* mapper.end()
-  }
-}
-
-// Los modelos que permite tu plan (se muestra al hacer login). Es informativo:
-// si falla, el login ya está hecho y no debe dar error
-export async function listModels(): Promise<string[]> {
-  try {
-    const { accessToken } = await getCopilotToken()
-    const res = await fetch(`${endpoints().copilot}/models`, {
-      headers: { ...EDITOR_HEADERS, authorization: `Bearer ${accessToken}` },
-    })
-    if (!res.ok) return []
-    const data = (await res.json()) as {
-      data: {
-        id: string
-        model_picker_enabled?: boolean
-        capabilities?: { type?: string }
-        supported_endpoints?: string[]
-      }[]
-    }
-    return data.data
-      .filter(
-        (m) =>
-          m.model_picker_enabled &&
-          m.capabilities?.type !== 'embeddings' &&
-          // Sin el campo, se asume que admite /chat/completions
-          (m.supported_endpoints?.includes('/chat/completions') ?? true),
-      )
-      .map((m) => m.id)
-  } catch {
-    return []
   }
 }
 

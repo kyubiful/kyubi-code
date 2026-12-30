@@ -10,6 +10,7 @@
 // - ClaudeSdkAgent: un AgentRunner que delega el loop en el SDK. Le damos NUESTRAS
 //   tools mediante un servidor MCP en proceso y desactivamos las suyas; los permisos,
 //   hooks y eventos pasan por el mismo ToolRunner que usa nuestro loop.
+import { cachedModels } from '../core/model-cache.ts'
 import {
   createSdkMcpServer,
   query,
@@ -91,8 +92,59 @@ function baseOptions(model: string, system: string, cwd: string): Options {
 export class ClaudeSdkProvider implements Provider {
   readonly id = PROVIDER_ID
 
+  constructor(private runQuery: typeof query = query) {} // los tests pasan otro
+
+  readonly fallbackModels = MODELS
+
   models(): ModelInfo[] {
-    return MODELS
+    // Los alias fijos valen siempre, los liste el SDK o no
+    const listed = cachedModels(PROVIDER_ID, MODELS)
+    return [
+      ...MODELS.map((m) => listed.find((l) => l.id === m.id) ?? m),
+      ...listed.filter((l) => !MODELS.some((m) => m.id === l.id)),
+    ]
+  }
+
+  // Los alias que ofrece Claude Code. No indica los límites: se toman de la lista fija
+  async fetchModels(signal: AbortSignal): Promise<ModelInfo[]> {
+    const abortController = new AbortController()
+    signal.addEventListener('abort', () => abortController.abort(), {
+      once: true,
+    })
+    // Un prompt que no envía nada: la sesión solo sirve para preguntar
+    async function* idle(): AsyncGenerator<never> {
+      await new Promise((resolve) =>
+        abortController.signal.addEventListener('abort', resolve),
+      )
+    }
+    const session = this.runQuery({
+      prompt: idle(),
+      options: {
+        ...baseOptions('sonnet', '', process.cwd()),
+        persistSession: false,
+        abortController,
+      },
+    })
+    try {
+      const models = await session.supportedModels()
+      return models
+        .filter((m) => m.value !== 'default')
+        .map((m) => {
+          const base = MODELS.find((s) => s.id === m.value.split('[')[0])
+          return {
+            id: m.value,
+            name: m.displayName,
+            contextWindow: m.value.includes('[1m]')
+              ? 1_000_000
+              : (base?.contextWindow ?? 200_000),
+            maxOutputTokens: base?.maxOutputTokens ?? 32_000,
+            supportsThinking: true,
+          }
+        })
+    } finally {
+      session.close()
+      abortController.abort()
+    }
   }
 
   // Un turno sin tools: el historial va como texto en el prompt
@@ -105,7 +157,7 @@ export class ClaudeSdkProvider implements Provider {
       once: true,
     })
     const prompt = transcript(req.messages)
-    const messages = query({
+    const messages = this.runQuery({
       prompt,
       options: {
         ...baseOptions(req.model, req.system, process.cwd()),

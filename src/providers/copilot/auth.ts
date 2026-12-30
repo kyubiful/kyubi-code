@@ -88,7 +88,9 @@ export async function login(
 }
 
 // Token de Copilot válido, renovándolo si está a punto de caducar
-export async function getCopilotToken(): Promise<OAuthCredential> {
+export async function getCopilotToken(
+  signal?: AbortSignal,
+): Promise<OAuthCredential> {
   const credential = await getCredential(AUTH_KEY)
   if (credential?.type !== 'oauth') {
     throw new ProviderError(
@@ -98,16 +100,20 @@ export async function getCopilotToken(): Promise<OAuthCredential> {
     )
   }
   if (credential.expiresAt - Date.now() > 60_000) return credential
-  const renewed = await exchange(credential.refreshToken)
+  const renewed = await exchange(credential.refreshToken, signal)
   await setCredential(AUTH_KEY, renewed)
   return renewed
 }
 
 // Token de GitHub → token de Copilot
-async function exchange(githubToken: string): Promise<OAuthCredential> {
+async function exchange(
+  githubToken: string,
+  signal?: AbortSignal,
+): Promise<OAuthCredential> {
   let res: Response
   try {
     res = await fetch(`${endpoints().githubApi}/copilot_internal/v2/token`, {
+      signal,
       headers: {
         ...EDITOR_HEADERS,
         accept: 'application/json',
