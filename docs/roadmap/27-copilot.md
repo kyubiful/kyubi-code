@@ -32,6 +32,8 @@ Además, para los modelos de Claude: la petición no puede terminar en un turno 
 
 Copilot solo responde a clientes que se identifican como un editor conocido (`EDITOR_HEADERS`). `x-initiator` vale `user` cuando la petición la origina tu mensaje y `agent` cuando sigue a una tool, como hace el plugin oficial.
 
+> **Ampliación posterior al paso.** El código actual ya no usa solo Chat Completions: como opencode, pide cada modelo por la API que anuncia `/models` (`/v1/messages` para Claude, `/responses` para GPT-5 y posteriores, `/chat/completions` para el resto), reutilizando los traductores de `anthropic/` y `openai/`, y usa la URL de la API que indica tu cuenta. Los bloques de código de abajo son la versión del paso.
+
 ## Instala
 
 No hay dependencias nuevas en este paso.
