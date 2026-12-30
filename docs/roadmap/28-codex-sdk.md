@@ -313,6 +313,14 @@ export class CodexAgent implements AgentRunner {
         emit,
       )
     }
+    // Después de los mensajes, como en el paso 25: si no, al retomar se descartaría
+    if (this.threadId) {
+      emit({
+        type: 'provider_session',
+        provider: PROVIDER_ID,
+        id: this.threadId,
+      })
+    }
     emit({
       type: 'turn_end',
       turn,
@@ -335,11 +343,6 @@ export class CodexAgent implements AgentRunner {
     switch (event.type) {
       case 'thread.started':
         this.threadId = event.thread_id
-        emit({
-          type: 'provider_session',
-          provider: PROVIDER_ID,
-          id: event.thread_id,
-        })
         return
       case 'item.started':
         if (event.item.type === 'command_execution') {
@@ -743,7 +746,7 @@ test('un agente sin write, edit o bash va en solo lectura', async () => {
 ## Comprueba
 
 ```bash
-bun test                       # 187 tests (con un cliente de Codex falso)
+bun test                       # 201 tests (con un cliente de Codex falso)
 bunx codex login               # login de Codex CLI con tu cuenta de ChatGPT
 bun src/cli.ts -p "lista los archivos de src" --provider codex
 bun run dev                    # y prueba /mode plan: Codex pasa a solo lectura

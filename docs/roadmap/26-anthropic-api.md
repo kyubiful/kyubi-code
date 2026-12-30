@@ -677,7 +677,7 @@ test('descarta el thinking de otros providers y los textos vacíos', () => {
 ## Comprueba
 
 ```bash
-bun test                       # 179 tests: el loop completo contra un servidor que simula la Messages API
+bun test                       # 193 tests: el loop completo contra un servidor que simula la Messages API
 bun src/cli.ts login anthropic
 bun src/cli.ts -p "lee package.json y resume el proyecto" --provider anthropic
 ```

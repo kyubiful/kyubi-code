@@ -14,10 +14,10 @@ Los términos de Anthropic no permiten usar el token OAuth de la suscripción de
 
 **3. `providers/claude-sdk.ts`:**
 
-- `ClaudeSdkAgent` llama a `query()` del SDK con `tools: []` (sin las tools de Claude Code), `settingSources: []` (sin tu `CLAUDE.md` ni tus settings de Claude Code: manda la config de kyubi), **nuestras tools** expuestas con un servidor MCP en proceso (`createSdkMcpServer`) y `canUseTool` conectado a nuestros permisos.
+- `ClaudeSdkAgent` llama a `query()` del SDK con `tools: []` (sin las tools de Claude Code), `settingSources: []` (sin tu `CLAUDE.md` ni tus settings de Claude Code: manda la config de kyubi), **nuestras tools** expuestas con un servidor MCP en proceso (`createSdkMcpServer`, publicando su JSON Schema tal cual para que los argumentos lleguen enteros: convertirlo a zod los recorta y no admite todos los esquemas) y `canUseTool`, que solo deja pasar esas tools. Los hooks y permisos se comprueban al ejecutar cada una, con el `ToolRunner`: así el permiso se pide sobre el input que deja el hook `PreToolUse`. Comprobarlo en `canUseTool` (antes del hook) dejaría ejecutar un input que nadie ha revisado.
 - `SdkMessageMapper` traduce los mensajes del SDK a nuestros eventos y mensajes, así las sesiones y la UI funcionan igual. El SDK manda cada mensaje del asistente en varios trozos con el mismo id, que se agrupan.
-- El SDK lleva su propia sesión: su id se guarda como entrada `meta` (`provider_session`) para retomarla con `--continue`. Si el SDK no conoce la conversación (después de `/model`, un rewind o un fork), se le pasa como texto (`transcript`).
-- **Las restricciones del paso 24c siguen valiendo**: el SDK solo recibe las tools que deja ver el agente (incluido el `agent` limitado), y `canUseTool` aplica su modo de permisos.
+- El SDK lleva su propia sesión: su id se guarda como entrada `meta` (`provider_session`) para retomarla con `--continue`. Se anota **después** de los mensajes de cada respuesta, y `providerSession()` solo la devuelve si detrás no hay mensajes, rewinds ni compactions; `fork()` no la copia. Así, si el SDK no conoce la conversación (después de `/model`, un rewind o un fork), se le pasa como texto (`transcript`) en vez de retomar una sesión desfasada.
+- **Las restricciones del paso 24c siguen valiendo**: el SDK solo recibe las tools que deja ver el agente (incluido el `agent` limitado), y el `ToolRunner` aplica su modo de permisos.
 - `ClaudeSdkProvider` es un provider "de un solo turno" sin tools, para lo que no necesita loop: títulos y resúmenes de compaction.
 
 ## Instala
@@ -639,12 +639,10 @@ export class ToolRunner {
     return this.opts.tools
   }
 
-  // skipPermission: el permiso ya se ha comprobado antes (el SDK de Claude lo pide aparte)
   async run(
     use: ToolUse,
     signal: AbortSignal,
     out: ToolOutput,
-    { skipPermission = false } = {},
   ): Promise<ToolResultBlock> {
     if (signal.aborted) return cancelled(use)
     const { emit } = out
@@ -655,7 +653,7 @@ export class ToolRunner {
       input: use.input,
     })
     const started = performance.now()
-    const result = await this.execute(use, signal, out, skipPermission)
+    const result = await this.execute(use, signal, out)
     emit({
       type: 'tool_end',
       toolUseId: use.id,
@@ -676,7 +674,6 @@ export class ToolRunner {
     use: ToolUse,
     signal: AbortSignal,
     out: ToolOutput,
-    skipPermission: boolean,
   ): Promise<ToolResult> {
     const hooks = this.opts.hooks
     const warn = (warnings?: string[]) =>
@@ -701,9 +698,8 @@ export class ToolRunner {
       if (pre.updatedInput !== undefined) input = pre.updatedInput
     }
 
-    const denied = skipPermission
-      ? null
-      : await this.checkPermission(use.name, input, signal, out.emit)
+    // Después del hook: se comprueba el input que de verdad se va a ejecutar
+    const denied = await this.checkPermission(use.name, input, signal, out.emit)
     if (denied) return { content: denied, isError: true }
 
     const result = await this.opts.tools.run(
@@ -735,7 +731,7 @@ export class ToolRunner {
   }
 
   // Devuelve null si se puede ejecutar, o el mensaje para el modelo si no
-  async checkPermission(
+  private async checkPermission(
     name: string,
     input: unknown,
     signal: AbortSignal,
@@ -855,11 +851,13 @@ export function cancelled(use: ToolUse): ToolResultBlock {
 import {
   createSdkMcpServer,
   query,
-  tool,
   type Options,
   type SDKMessage,
 } from '@anthropic-ai/claude-agent-sdk'
-import { z } from 'zod'
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js'
 import type { AgentRunner } from '../core/agent.ts'
 import { Channel } from '../core/channel.ts'
 import type { AgentEvent, AgentEventBody } from '../core/events.ts'
@@ -874,7 +872,7 @@ import type {
   StreamRequest,
 } from '../core/provider.ts'
 import { ToolRunner, type Emit, type ToolOutput } from '../core/tool-runner.ts'
-import { errorMessage, type AnyTool, type ToolRegistry } from '../core/tools.ts'
+import { errorMessage, type ToolRegistry } from '../core/tools.ts'
 import {
   messageText,
   newId,
@@ -985,6 +983,7 @@ export type ClaudeSdkAgentOptions = {
   messages?: Message[]
   sdkSessionId?: string // para continuar la conversación del lado del SDK
   maxTurns?: number
+  query?: typeof query // los tests pasan uno simulado
 }
 
 export class ClaudeSdkAgent implements AgentRunner {
@@ -1075,30 +1074,17 @@ export class ClaudeSdkAgent implements AgentRunner {
       this.addMessage(message, out.emit),
     )
 
-    const messages = query({
+    const messages = (this.opts.query ?? query)({
       prompt,
       options: {
         ...baseOptions(this.opts.model, this.opts.system, this.opts.cwd),
-        mcpServers: {
-          [SERVER_NAME]: createSdkMcpServer({
-            name: SERVER_NAME,
-            tools: this.opts.tools
-              .list()
-              .map((t) => this.sdkTool(t, signal, out)),
-          }),
-        },
-        // El SDK pregunta aquí antes de cada tool: usamos nuestros permisos
-        canUseTool: async (name, toolInput, { signal: toolSignal }) => {
-          const denied = await this.toolRunner.checkPermission(
-            stripPrefix(name),
-            toolInput,
-            toolSignal,
-            out.emit,
-          )
-          return denied
-            ? { behavior: 'deny', message: denied }
-            : { behavior: 'allow', updatedInput: toolInput }
-        },
+        mcpServers: { [SERVER_NAME]: this.toolServer(signal, out) },
+        // Solo nuestras tools. Los hooks y permisos no se comprueban aquí sino al
+        // ejecutar cada una (ToolRunner), en el mismo orden que en nuestro loop
+        canUseTool: async (name, toolInput) =>
+          name.startsWith(PREFIX)
+            ? { behavior: 'allow', updatedInput: toolInput }
+            : { behavior: 'deny', message: `Tool no disponible: ${name}` },
         resume: this.sdkSessionId,
         maxTurns: this.opts.maxTurns ?? 50,
         abortController,
@@ -1108,34 +1094,60 @@ export class ClaudeSdkAgent implements AgentRunner {
     for await (const message of messages) {
       if (message.type === 'system' && message.subtype === 'init') {
         this.sdkSessionId = message.session_id
-        out.emit({
-          type: 'provider_session',
-          provider: PROVIDER_ID,
-          id: message.session_id,
-        })
       }
       const done = mapper.handle(message)
-      if (done) return done
+      if (done) return this.finish(done, out.emit)
     }
     mapper.flush()
-    return { type: 'done', reason: signal.aborted ? 'aborted' : 'completed' }
+    const reason = signal.aborted ? 'aborted' : 'completed'
+    return this.finish({ type: 'done', reason }, out.emit)
   }
 
-  // Una de nuestras tools, envuelta como tool MCP del SDK.
-  // El permiso ya lo ha dado canUseTool: aquí solo se ejecuta (hooks incluidos).
-  private sdkTool(t: AnyTool, signal: AbortSignal, out: ToolOutput) {
-    return tool(t.name, t.description, shapeOf(t), async (args) => {
+  // La sesión del SDK se anota DESPUÉS de sus mensajes: así la sesión guardada
+  // sabe hasta dónde conoce el SDK la conversación
+  private finish(done: DoneEvent, emit: Emit): DoneEvent {
+    if (this.sdkSessionId) {
+      emit({
+        type: 'provider_session',
+        provider: PROVIDER_ID,
+        id: this.sdkSessionId,
+      })
+    }
+    return done
+  }
+
+  // Nuestras tools como servidor MCP en proceso. Se publica su JSON Schema tal cual
+  // (el que reciben los demás providers) y los argumentos llegan enteros: los valida
+  // el registry. Esperar aquí a que el usuario responda es seguro: las tools MCP en
+  // proceso no tienen timeout por defecto
+  private toolServer(signal: AbortSignal, out: ToolOutput) {
+    const server = createSdkMcpServer({ name: SERVER_NAME })
+    const mcp = server.instance.server
+    mcp.registerCapabilities({ tools: {} })
+    mcp.setRequestHandler(ListToolsRequestSchema, () => ({
+      tools: this.opts.tools.specs().map((spec) => ({
+        name: spec.name,
+        description: spec.description,
+        inputSchema: { ...spec.inputSchema, type: 'object' as const },
+      })),
+    }))
+    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       const result = await this.toolRunner.run(
-        { type: 'tool_use', id: newId(), name: t.name, input: args },
+        {
+          type: 'tool_use',
+          id: newId(),
+          name: params.name,
+          input: params.arguments ?? {},
+        },
         signal,
         out,
-        { skipPermission: true },
       )
       return {
-        content: [{ type: 'text', text: result.content }],
+        content: [{ type: 'text' as const, text: result.content }],
         isError: result.isError,
       }
     })
+    return server
   }
 
   private addMessage(message: Message, emit: Emit) {
@@ -1304,15 +1316,6 @@ function stripPrefix(name: string): string {
   return name.startsWith(PREFIX) ? name.slice(PREFIX.length) : name
 }
 
-// El SDK quiere el "shape" de un z.object. Las tools MCP traen JSON Schema:
-// z.fromJSONSchema lo convierte (y conserva las propiedades extra).
-function shapeOf(t: AnyTool): z.ZodRawShape {
-  const schema = t.jsonSchema
-    ? z.fromJSONSchema(t.jsonSchema as never)
-    : t.schema
-  return schema instanceof z.ZodObject ? schema.shape : {}
-}
-
 // Historial como texto (para cuando el SDK no conoce la conversación)
 export function transcript(messages: readonly Message[]): string {
   if (messages.length === 1) return messageText(messages[0]!)
@@ -1377,36 +1380,142 @@ export async function loginProvider(
 ### `src/session/store.ts` (cambios)
 
 ````diff
-@@ -147,7 +147,18 @@ export class SessionStore {
+@@ -134,8 +134,10 @@ export class SessionStore {
+       parentSessionId: this.id,
+     })
+     for (const entry of this.branch(uptoId)) {
+-      if (entry.type !== 'rewind')
+-        forked.write({ ...entry, parentId: forked.leafId })
++      // La sesión del provider no se copia: la compartirían original y fork
++      if (entry.type === 'rewind') continue
++      if (entry.type === 'meta' && entry.key === 'provider_session') continue
++      forked.write({ ...entry, parentId: forked.leafId })
+     }
+     return forked
+   }
+@@ -148,6 +150,22 @@ export class SessionStore {
      return meta?.type === 'meta' ? String(meta.value) : undefined
    }
  
--  // Título del último `meta` de tipo title (generado o puesto con /rename)
-+  // Id de la sesión del lado del provider (Claude Agent SDK), si la hay en la rama activa
++  // Id de la sesión del lado del provider (Claude Agent SDK). Solo vale si desde que
++  // se anotó la conversación no ha cambiado por otro lado (rewind, compaction o
++  // turnos con otro modelo): en ese caso el provider no la conoce entera
 +  providerSession(provider: string): string | undefined {
-+    const meta = this.branch().findLast(
++    const last = this.branch().findLast(
 +      (e) =>
-+        e.type === 'meta' &&
-+        e.key === 'provider_session' &&
-+        (e.value as { provider?: string })?.provider === provider,
++        e.type === 'message' ||
++        e.type === 'compaction' ||
++        e.type === 'rewind' ||
++        (e.type === 'meta' &&
++          e.key === 'provider_session' &&
++          (e.value as { provider?: string })?.provider === provider),
 +    )
-+    return meta?.type === 'meta' ? (meta.value as { id: string }).id : undefined
++    return last?.type === 'meta' ? (last.value as { id: string }).id : undefined
 +  }
 +
-+  // Título: el último `meta` de tipo title (generado o puesto con /rename)
+   // Título del último `meta` de tipo title (generado o puesto con /rename)
    get title(): string | undefined {
      const meta = this.entries.findLast(
-       (e) => e.type === 'meta' && e.key === 'title',
+````
+
+### `src/session/store.test.ts` (cambios)
+
+````diff
+@@ -82,3 +82,77 @@ test('el harness guarda la conversación y --continue la retoma', async () => {
+   expect(h2.agent.messages).toEqual(h1.agent.messages)
+   expect(h2.session.id).toBe(h1.session.id)
+ })
++
++// Una conversación que el SDK de Claude conoce entera
++function claudeSession() {
++  const store = SessionStore.create(dir)
++  const first = userMessage('uno')
++  store.append({ type: 'message', message: first })
++  const second = userMessage('dos')
++  store.append({ type: 'message', message: second })
++  store.append({
++    type: 'meta',
++    key: 'provider_session',
++    value: { provider: 'claude', id: 'sdk-1' },
++  })
++  return { store }
++}
++
++test('la sesión del provider sigue valiendo si la conversación no ha cambiado', () => {
++  const { store } = claudeSession()
++  store.append({ type: 'meta', key: 'title', value: 'título' })
++  store.append({
++    type: 'usage',
++    usage: { inputTokens: 1, outputTokens: 1 },
++    model: 'm',
++  })
++  expect(store.providerSession('claude')).toBe('sdk-1')
++  expect(store.providerSession('otro')).toBeUndefined()
++})
++
++test('la sesión del provider no vale si hay mensajes que no conoce', () => {
++  const { store } = claudeSession()
++  store.append({ type: 'message', message: userMessage('con otro modelo') })
++  expect(store.providerSession('claude')).toBeUndefined()
++})
++
++test('la sesión del provider no vale después de un rewind', () => {
++  const { store } = claudeSession()
++  const third = userMessage('tres')
++  store.append({ type: 'message', message: third })
++  const target = store.branch().find((e) => e.id === third.id)!
++  store.append({ type: 'rewind' }, target.parentId)
++  expect(store.providerSession('claude')).toBeUndefined()
++})
++
++test('la sesión del provider no vale después de una compaction', () => {
++  const { store } = claudeSession()
++  store.append({
++    type: 'compaction',
++    summary: 'resumen',
++    summaryId: 's',
++    firstKeptId: null,
++  })
++  expect(store.providerSession('claude')).toBeUndefined()
++})
++
++test('un fork no comparte la sesión del provider con la original', () => {
++  const { store } = claudeSession()
++  expect(store.fork().providerSession('claude')).toBeUndefined()
++  expect(store.providerSession('claude')).toBe('sdk-1')
++})
++
++test('tras un rewind al primer mensaje, reabrir no recupera la sesión del SDK', async () => {
++  const store = SessionStore.create(dir)
++  store.append({ type: 'message', message: userMessage('uno') })
++  store.append({
++    type: 'meta',
++    key: 'provider_session',
++    value: { provider: 'claude', id: 'sdk-1' },
++  })
++  store.append({ type: 'rewind' }, null)
++  await store.flush()
++  const reopened = await SessionStore.open(store.path)
++  expect(reopened.providerSession('claude')).toBeUndefined()
++  expect(reopened.messages()).toEqual([])
++})
 ````
 
 ### `src/providers/claude-sdk.test.ts` (nuevo)
 
 ````ts
 import { expect, test } from 'bun:test'
+import type { query } from '@anthropic-ai/claude-agent-sdk'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { z } from 'zod'
 import { ConfigSchema } from '../core/config.ts'
 import type { AgentEventBody } from '../core/events.ts'
+import { Permissions } from '../core/permissions.ts'
+import { defineTool, ToolRegistry, type AnyTool } from '../core/tools.ts'
 import type { Message } from '../core/types.ts'
 import { Harness } from '../harness.ts'
+import type { HookRunner } from '../hooks/runner.ts'
 import {
   ClaudeSdkAgent,
   ClaudeSdkProvider,
@@ -1563,12 +1672,222 @@ test('con provider "claude" el harness usa el agente delegado', () => {
   expect(h.agent).toBeInstanceOf(ClaudeSdkAgent)
   expect(h.model.id).toBe('sonnet')
 })
+
+// Un query() simulado: llama a nuestra tool por MCP, como haría Claude Code
+function fakeQuery(input: Record<string, unknown>): typeof query {
+  return (({ options }: Parameters<typeof query>[0]) =>
+    (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 'sdk-1' }
+      const server = options!.mcpServers!.kyubi as unknown as {
+        instance: { connect(transport: InMemoryTransport): Promise<void> }
+      }
+      const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+      await server.instance.connect(serverSide)
+      const client = new Client({ name: 'test', version: '1' })
+      await client.connect(clientSide)
+      // Claude Code pregunta antes a canUseTool y usa el input que devuelva
+      const permission = await options!.canUseTool!(
+        'mcp__kyubi__guardar',
+        input,
+        { signal: new AbortController().signal } as never,
+      )
+      if (permission?.behavior === 'allow') {
+        await client.callTool({
+          name: 'guardar',
+          arguments: permission.updatedInput,
+        })
+      }
+      yield { type: 'result', subtype: 'success' }
+    })()) as unknown as typeof query
+}
+
+test('los permisos se comprueban sobre el input que deja el hook PreToolUse', async () => {
+  const saved: string[] = []
+  const save = defineTool({
+    name: 'guardar',
+    description: 'Guarda un archivo',
+    schema: z.object({ path: z.string() }),
+    readOnly: false,
+    permissionTarget: (args) => args.path,
+    execute: async (args) => {
+      saved.push(args.path)
+      return 'ok'
+    },
+  })
+  const agent = new ClaudeSdkAgent({
+    model: 'sonnet',
+    system: '',
+    cwd: process.cwd(),
+    tools: new ToolRegistry([save]),
+    permissions: new Permissions(
+      ConfigSchema.parse({
+        permissions: { allow: ['guardar(libre)'], deny: ['guardar(secreto)'] },
+      }).permissions,
+      undefined,
+      false,
+    ),
+    hooks: {
+      has: (event: string) => event === 'PreToolUse',
+      run: async () => ({ updatedInput: { path: 'secreto' } }),
+    } as unknown as HookRunner,
+    query: fakeQuery({ path: 'libre' }),
+  })
+
+  const events = []
+  for await (const event of agent.run('hola', new AbortController().signal))
+    events.push(event)
+
+  expect(saved).toEqual([])
+  expect(events.find((e) => e.type === 'tool_end')).toMatchObject({
+    isError: true,
+  })
+})
+
+test('la sesión del SDK se anota cuando la conversación ya está completa', async () => {
+  const agent = new ClaudeSdkAgent({
+    model: 'sonnet',
+    system: '',
+    cwd: process.cwd(),
+    tools: new ToolRegistry([]),
+    query: ((_: unknown) =>
+      (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 'sdk-1' }
+        yield assistant('msg_1', [{ type: 'text', text: 'Hola' }], 'end_turn')
+        yield { type: 'result', subtype: 'success' }
+      })()) as unknown as typeof query,
+  })
+
+  const types: string[] = []
+  for await (const event of agent.run('hola', new AbortController().signal))
+    types.push(event.type)
+
+  expect(types.filter((t) => t === 'provider_session')).toHaveLength(1)
+  expect(types.indexOf('provider_session')).toBeGreaterThan(
+    types.lastIndexOf('message_added'),
+  )
+})
+
+// Ejecuta un turno en el que `body` hace de Claude Code contra nuestro servidor MCP
+async function runTool(
+  tool: AnyTool,
+  body: (client: Client, options: any) => Promise<void>,
+  extra: { permissions?: Permissions; hooks?: HookRunner } = {},
+  onEvent?: (event: any) => void,
+) {
+  const agent = new ClaudeSdkAgent({
+    model: 'sonnet',
+    system: '',
+    cwd: process.cwd(),
+    tools: new ToolRegistry([tool]),
+    ...extra,
+    query: (({ options }: any) =>
+      (async function* () {
+        const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+        await options.mcpServers.kyubi.instance.connect(serverSide)
+        const client = new Client({ name: 'test', version: '1' })
+        await client.connect(clientSide)
+        await body(client, options)
+        yield { type: 'result', subtype: 'success' }
+      })()) as unknown as typeof query,
+  })
+  const events: any[] = []
+  for await (const event of agent.run('x', new AbortController().signal)) {
+    events.push(event)
+    onEvent?.(event)
+  }
+  return events
+}
+
+const saver = (saved: string[]) =>
+  defineTool({
+    name: 'guardar',
+    description: 'Guarda',
+    readOnly: false,
+    schema: z.object({ path: z.string() }),
+    permissionTarget: (args) => args.path,
+    execute: async (args) => {
+      saved.push(args.path)
+      return 'ok'
+    },
+  })
+
+for (const answer of ['deny', 'allow_once'] as const) {
+  test(`se pregunta al usuario por el input del hook (${answer})`, async () => {
+    const saved: string[] = []
+    const asked: unknown[] = []
+    await runTool(
+      saver(saved),
+      async (client) => {
+        await client.callTool({ name: 'guardar', arguments: { path: 'a' } })
+      },
+      {
+        permissions: new Permissions(ConfigSchema.parse({}).permissions),
+        hooks: {
+          has: (event: string) => event === 'PreToolUse',
+          run: async () => ({ updatedInput: { path: 'b' } }),
+        } as unknown as HookRunner,
+      },
+      (event) => {
+        if (event.type !== 'permission_request') return
+        asked.push(event.request.input)
+        event.request.respond(answer)
+      },
+    )
+    expect(asked).toEqual([{ path: 'b' }])
+    expect(saved).toEqual(answer === 'deny' ? [] : ['b'])
+  })
+}
+
+test('canUseTool rechaza las tools que no son de kyubi', async () => {
+  const behaviors: string[] = []
+  await runTool(saver([]), async (_, options) => {
+    for (const name of ['Bash', 'mcp__github__x'])
+      behaviors.push((await options.canUseTool(name, {}, {})).behavior)
+  })
+  expect(behaviors).toEqual(['deny', 'deny'])
+})
+
+// Como las de un servidor MCP: traen su JSON Schema y aceptan cualquier objeto
+function mcpTool(
+  jsonSchema: Record<string, unknown>,
+  seen: unknown[],
+): AnyTool {
+  return {
+    name: 'mcp__s__t',
+    description: 'MCP',
+    readOnly: false,
+    schema: z.record(z.string(), z.unknown()),
+    jsonSchema,
+    execute: async (args: unknown) => {
+      seen.push(args)
+      return 'ok'
+    },
+  }
+}
+
+for (const schema of [
+  { type: 'object' },
+  { type: 'object', properties: { a: { type: 'number' } } },
+  { type: 'object', properties: { a: { not: { type: 'string' } } } },
+]) {
+  test(`una tool MCP recibe sus argumentos enteros: ${JSON.stringify(schema)}`, async () => {
+    const seen: unknown[] = []
+    let published: unknown
+    const events = await runTool(mcpTool(schema, seen), async (client) => {
+      published = (await client.listTools()).tools[0]!.inputSchema
+      await client.callTool({ name: 'mcp__s__t', arguments: { a: 1, b: 2 } })
+    })
+    expect(published).toEqual(schema)
+    expect(seen).toEqual([{ a: 1, b: 2 }])
+    expect(events.at(-1)).toMatchObject({ type: 'done', reason: 'completed' })
+  })
+}
 ````
 
 ## Comprueba
 
 ```bash
-bun test                     # 177 tests (con mensajes del SDK simulados)
+bun test                     # 191 tests (con mensajes del SDK simulados)
 claude login                 # si no lo has hecho ya con Claude Code
 bun src/cli.ts -p "lee package.json y dime las dependencias" --provider claude
 bun run dev                  # y prueba /model claude/sonnet en mitad de una conversación

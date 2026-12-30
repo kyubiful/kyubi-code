@@ -779,7 +779,7 @@ test('toChatMessages descarta el thinking y pone los mensajes en cola tras los t
 ## Comprueba
 
 ```bash
-bun test                                   # 182 tests: login, token y chat contra un GitHub simulado
+bun test                                   # 196 tests: login, token y chat contra un GitHub simulado
 bun src/cli.ts login copilot               # te muestra un código y la lista de modelos de tu plan
 bun src/cli.ts -p "lee package.json y resume el proyecto" --provider copilot --model gpt-4.1
 ```
