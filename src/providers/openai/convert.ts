@@ -64,7 +64,10 @@ type ErrorEvent = { type: 'error'; message?: string; code?: string }
 
 // --- Mensajes internos → input de la API -------------------------------------------
 
-export function toResponsesInput(messages: Message[]): ResponseInputItem[] {
+export function toResponsesInput(
+  messages: Message[],
+  key = PROVIDER_DATA_KEY, // de quién es el razonamiento que se puede reenviar
+): ResponseInputItem[] {
   const input: ResponseInputItem[] = []
   for (const message of messages) {
     for (const block of message.content) {
@@ -86,7 +89,7 @@ export function toResponsesInput(messages: Message[]): ResponseInputItem[] {
           break
         case 'thinking':
           // Solo se reenvía el razonamiento que generó este mismo provider
-          if (block.providerData?.provider === PROVIDER_DATA_KEY) {
+          if (block.providerData?.provider === key) {
             input.push(block.providerData.data as ReasoningItem)
           }
           break
@@ -127,6 +130,8 @@ export function toResponsesTools(tools: ToolSpec[]) {
 export class ResponsesStreamMapper {
   private sawToolCall = false
 
+  constructor(private key: string = PROVIDER_DATA_KEY) {}
+
   map(event: ResponsesStreamEvent): ProviderEvent[] {
     switch (event.type) {
       case 'response.output_text.delta':
@@ -154,7 +159,7 @@ export class ResponsesStreamMapper {
           return [
             {
               type: 'thinking_end',
-              providerData: { provider: PROVIDER_DATA_KEY, data: reasoning },
+              providerData: { provider: this.key, data: reasoning },
             },
           ]
         }

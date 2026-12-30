@@ -202,6 +202,8 @@ test('copilot: nombres y límites del plan', async () => {
         name: 'Claude X',
         contextWindow: 700,
         maxOutputTokens: 70,
+        api: 'chat',
+        supportsThinking: false,
       },
     ])
   } finally {

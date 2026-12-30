@@ -10,6 +10,7 @@ export type Credential =
       refreshToken: string
       expiresAt: number // epoch ms
       accountId?: string
+      apiUrl?: string // URL de la API que corresponde a la cuenta (copilot)
     }
   | { type: 'api'; key: string }
 

@@ -147,7 +147,10 @@ test('device flow: muestra el código, espera la aprobación y guarda los tokens
   const models = await new CopilotProvider().fetchModels(
     AbortSignal.timeout(2000),
   )
-  expect(models.map((m) => m.id)).toEqual(['gpt-4.1'])
+  expect(models.map((m) => [m.id, m.api])).toEqual([
+    ['gpt-4.1', 'chat'],
+    ['gpt-6-sol', 'responses'],
+  ])
 })
 
 test('el agent loop funciona con Chat Completions (tool call a trozos)', async () => {

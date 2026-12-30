@@ -8,6 +8,8 @@ export type ModelInfo = {
   contextWindow: number // Contexto total del modelo
   maxOutputTokens: number
   supportsThinking?: boolean
+  // API por la que se pide, en los providers con varias (copilot)
+  api?: 'messages' | 'responses' | 'chat'
 }
 
 // Lo que el provider recibe de cada tool: el schema ya convertido a JSON
