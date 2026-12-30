@@ -2,8 +2,9 @@
 //
 // `provider.models()` es síncrono (se usa al arrancar para elegir modelo y saber su
 // ventana de contexto), así que la red solo se usa para refrescar esta caché: al
-// hacer login y al abrir /model. Sin caché se usa la lista fija de cada provider.
-// KYUBI_MODELS_REFRESH=off desactiva el refresco al abrir /model.
+// abrir la TUI (en segundo plano), al hacer login y al abrir /model. Sin caché se
+// usa la lista fija de cada provider.
+// KYUBI_MODELS_REFRESH=off desactiva el refresco de la TUI y de /model.
 import { readFileSync } from 'node:fs'
 import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -87,7 +88,30 @@ export async function refreshModels(
   }
 }
 
-const attempted = new Map<string, number>() // cuándo se intentó
+// Último intento de cada lista en este proceso
+const attempted = new Map<string, { at: number; done: Promise<boolean> }>()
+
+function start(provider: Provider, key: string): Promise<boolean> {
+  const done = refreshModels(provider)
+  attempted.set(key, { at: Date.now(), done })
+  return done
+}
+
+// Al abrir la TUI: pide todas las listas, sea cual sea su antigüedad
+export async function refreshAllModels(providers: Provider[]): Promise<void> {
+  if (process.env.KYUBI_MODELS_REFRESH === 'off') return
+  await Promise.all(
+    providers.map((provider) => {
+      const key = cachePath(provider.id)
+      if (!provider.fetchModels || !key) return false
+      // Si falla (sin red, token caducado), /model debe poder volver a pedirla
+      return start(provider, key).then((ok) => {
+        if (!ok) attempted.delete(key)
+        return ok
+      })
+    }),
+  )
+}
 
 // Refresca las cachés de más de un día. Solo espera a los providers que aún no
 // tienen ninguna; el resto se actualiza en segundo plano
@@ -99,9 +123,10 @@ export async function refreshStaleModels(providers: Provider[]): Promise<void> {
     if (cache && Date.now() - cache.fetchedAt < MAX_AGE_MS) continue
     const key = cachePath(provider.id)
     if (!provider.fetchModels || !key) continue
-    if (Date.now() - (attempted.get(key) ?? 0) < RETRY_MS) continue
-    attempted.set(key, Date.now())
-    const refresh = refreshModels(provider)
+    const last = attempted.get(key)
+    // Si ya se está pidiendo (o se intentó hace poco) no se repite
+    const refresh =
+      last && Date.now() - last.at < RETRY_MS ? last.done : start(provider, key)
     if (!cache) waiting.push(refresh)
   }
   await Promise.all(waiting)

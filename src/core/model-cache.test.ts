@@ -1,14 +1,15 @@
 import { expect, spyOn, test } from 'bun:test'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AnthropicProvider } from '../providers/anthropic/index.ts'
 import { ClaudeSdkProvider } from '../providers/claude-sdk.ts'
 import { CopilotProvider } from '../providers/copilot/index.ts'
 import { OpenAIProvider } from '../providers/openai/index.ts'
-import { setCredential } from './auth-store.ts'
+import { getCredential, setCredential } from './auth-store.ts'
 import {
   cachedModels,
   forgetModels,
+  refreshAllModels,
   refreshModels,
   refreshStaleModels,
 } from './model-cache.ts'
@@ -352,3 +353,65 @@ test('copilot: la renovación del token se cancela con el timeout', async () => 
     hung.stop(true)
   }
 }, 1000)
+
+test('al arrancar se piden las listas aunque la caché sea reciente', async () => {
+  let calls = 0
+  const fake = provider('f8', async () => [model(`m${++calls}`)])
+  await refreshModels(fake)
+  await withRefresh(() => refreshAllModels([fake]))
+  expect(fake.models()[0]!.id).toBe('m2')
+})
+
+test('/model espera al refresco del arranque si aún no hay lista', async () => {
+  const pending = Promise.withResolvers<ModelInfo[]>()
+  const fake = provider('f9', () => pending.promise)
+  await withRefresh(async () => {
+    void refreshAllModels([fake])
+    const opened = refreshStaleModels([fake])
+    setTimeout(() => pending.resolve([model('z')]), 10)
+    await opened
+    expect(fake.models()[0]!.id).toBe('z')
+  })
+})
+
+// Al arrancar, copilot puede renovar su token mientras otro provider renueva el suyo
+test('guardar credenciales a la vez no pierde ninguna', async () => {
+  const names = ['p1', 'p2', 'p3', 'p4', 'p5']
+  await Promise.all(
+    names.map((name) => setCredential(name, { type: 'api', key: name })),
+  )
+  for (const name of names)
+    expect(await getCredential(name)).toEqual({ type: 'api', key: name })
+})
+
+test('un fallo al arrancar no impide que /model vuelva a pedir la lista', async () => {
+  let online = false
+  const fake = provider('f10', async () => {
+    if (!online) throw new Error('sin red')
+    return [model('z')]
+  })
+  await withRefresh(async () => {
+    await refreshAllModels([fake])
+    online = true
+    await refreshStaleModels([fake])
+  })
+  expect(fake.models()[0]!.id).toBe('z')
+})
+
+test('auth.json enlazado (dotfiles) sigue siendo un enlace', async () => {
+  const previous = process.env.KYUBI_HOME!
+  const home = join(previous, 'enlazado')
+  const target = join(home, 'dotfiles.json')
+  await mkdir(home, { recursive: true })
+  await Bun.write(target, '{}')
+  await symlink(target, join(home, 'auth.json'))
+  process.env.KYUBI_HOME = home
+  try {
+    await setCredential('p', { type: 'api', key: 'k' })
+    expect(await Bun.file(target).json()).toEqual({
+      p: { type: 'api', key: 'k' },
+    })
+  } finally {
+    process.env.KYUBI_HOME = previous
+  }
+})
