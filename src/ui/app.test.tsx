@@ -2,7 +2,9 @@ import { afterEach, expect, test } from 'bun:test'
 import { testRender } from '@opentui/solid'
 import { ConfigSchema } from '../core/config.ts'
 import { Harness } from '../harness.ts'
+import { createProvider } from '../providers/index.ts'
 import { MockProvider, type MockScript } from '../providers/mock.ts'
+import type { SkillMeta } from '../skills/index.ts'
 import { App } from './app.tsx'
 
 type Setup = Awaited<ReturnType<typeof testRender>>
@@ -12,11 +14,12 @@ afterEach(async () => {
   setup = undefined
 })
 
-async function start(script?: MockScript) {
+async function start(script?: MockScript, skills?: SkillMeta[]) {
   const harness = new Harness({
     config: ConfigSchema.parse({ provider: 'mock' }),
     cwd: process.cwd(),
     provider: new MockProvider(script),
+    skills,
   })
   setup = await testRender(() => <App harness={harness} onExit={() => {}} />, {
     width: 80,
@@ -90,9 +93,89 @@ test('shift+tab cambia el modo de permisos', async () => {
 test('autocompleta comandos con tab', async () => {
   const t = await start()
   await t.mockInput.typeText('/hel')
-  await waitFor(t, '/help - Lista los comandos')
+  await waitFor(t, '❯ /help')
   t.mockInput.pressTab()
   t.mockInput.pressEnter()
   // La salida de /help es larga: se comprueba la última línea, que es la que queda a la vista
   await waitFor(t, '/worktree [merge]')
+})
+
+const skills = [
+  {
+    name: 'commit-style',
+    description: 'Cómo escribir commits',
+    path: '/no-existe/SKILL.md',
+    source: 'project' as const,
+  },
+]
+
+test('el menú de / se recorre con las flechas y enter ejecuta el comando', async () => {
+  const t = await start()
+  await send(t, 'echo: antes')
+  await waitFor(t, 'La tool devolvió: antes')
+  await t.mockInput.typeText('/')
+  await waitFor(t, '❯ /clear')
+  t.mockInput.pressArrow('down')
+  await waitFor(t, '❯ /compact')
+  t.mockInput.pressArrow('up')
+  t.mockInput.pressEnter()
+  // La pantalla se queda vacía: la conversación es nueva
+  await Bun.sleep(80)
+  await t.renderOnce()
+  expect(t.captureCharFrame()).not.toContain('La tool devolvió')
+})
+
+test('esc cierra el menú de /', async () => {
+  const t = await start()
+  await t.mockInput.typeText('/')
+  await waitFor(t, '❯ /clear')
+  t.mockInput.pressEscape()
+  await Bun.sleep(80)
+  await t.renderOnce()
+  expect(t.captureCharFrame()).not.toContain('❯ /clear')
+})
+
+test('enter en un comando con argumento obligatorio solo lo escribe', async () => {
+  const t = await start()
+  await t.mockInput.typeText('/ren')
+  await waitFor(t, '❯ /rename')
+  t.mockInput.pressEnter()
+  await t.mockInput.typeText('mi sesión')
+  t.mockInput.pressEnter()
+  await waitFor(t, 'Sesión renombrada: mi sesión')
+})
+
+test('/models abre un modal con buscador y cambia de provider y modelo', async () => {
+  const t = await start()
+  const model = createProvider('openai').models()[1]!
+  await send(t, '/models')
+  const frame = await waitFor(t, 'Elegir modelo')
+  expect(frame).toContain('openai')
+  expect(frame).toContain('mock')
+  await t.mockInput.typeText(model.name)
+  await waitFor(t, `❯ ${model.name}`)
+  t.mockInput.pressEnter()
+  await waitFor(t, `kyubi · openai/${model.id}`)
+})
+
+test('el modal se cierra con esc sin cambiar nada', async () => {
+  const t = await start()
+  await send(t, '/model')
+  await waitFor(t, 'Elegir modelo')
+  t.mockInput.pressEscape()
+  await Bun.sleep(80)
+  await t.renderOnce()
+  const frame = t.captureCharFrame()
+  expect(frame).not.toContain('Elegir modelo')
+  expect(frame).toContain('kyubi · mock/')
+})
+
+test('/skills abre un modal y deja la skill escrita en la caja', async () => {
+  const t = await start(undefined, skills)
+  await send(t, '/skills')
+  await waitFor(t, '❯ commit-style')
+  t.mockInput.pressEnter()
+  await waitFor(t, '/commit-style')
+  await t.mockInput.typeText('para el login')
+  await waitFor(t, '/commit-style para el login')
 })

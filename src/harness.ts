@@ -191,6 +191,7 @@ export class Harness {
       configPaths(this.cwd).local,
       opts.interactive ?? true,
     )
+    this.skills = opts.skills ?? []
     this.commands = new CommandRegistry([
       ...builtinCommands(),
       // Los comandos .md van después: si se llaman igual que una skill, ganan
@@ -217,6 +218,10 @@ export class Harness {
       )
     }
   }
+
+  // La interfaz puede mostrar modales (la TUI). Sin ellos, los comandos imprimen texto
+  picker = false
+  readonly skills: SkillMeta[]
 
   // Carpeta en la que trabaja ajora el agente principal
   get workdir(): string {
@@ -639,6 +644,7 @@ export class Harness {
         args,
         harness: this,
         print: (text, level = 'info') => emit({ type: 'notice', level, text }),
+        prefill: (text) => emit({ type: 'prefill', text }),
         select: (title, options) => {
           if (!this.permissions.interactive) return Promise.resolve(null)
           const { promise, resolve } = Promise.withResolvers<number | null>()

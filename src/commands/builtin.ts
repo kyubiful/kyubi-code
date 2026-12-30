@@ -2,7 +2,7 @@
 import { configPaths } from '../core/config'
 import type { PermissionMode } from '../core/permissions'
 import { messageText } from '../core/types'
-import { providerIds } from '../providers/index'
+import { createProvider, providerIds } from '../providers/index'
 import { resolve } from 'node:path'
 import { checkpointsAfter, type RewindMode } from '../session/checkpoints'
 import { deleteSession, exportMarkdown, listSessions } from '../session/manager'
@@ -46,10 +46,39 @@ export function builtinCommands(): Command[] {
     },
     {
       name: 'model',
+      aliases: ['models'],
       description: 'Muestra o cambia el modelo (provider/modelo o modelo)',
       argsHint: '[provider/modelo]',
       source: 'builtin',
-      async run({ args, harness, print }) {
+      async run({ args, harness, print, select }) {
+        if (!args && harness.picker) {
+          // Los del provider en uso y los del resto (el mock solo si es el actual)
+          const providers = [
+            harness.provider,
+            ...providerIds
+              .filter((id) => id !== 'mock' && id !== harness.provider.id)
+              .map(createProvider),
+          ]
+          const choices = providers.flatMap((provider) =>
+            provider.models().map((model) => ({ provider, model })),
+          )
+          const index = await select(
+            'Elegir modelo',
+            choices.map(({ provider, model }) => ({
+              label: model.name,
+              description: model.id,
+              group: provider.id,
+              current:
+                provider.id === harness.provider.id &&
+                model.id === harness.model.id,
+            })),
+          )
+          if (index === null) return handled
+          const { provider, model } = choices[index]!
+          harness.switchModel(`${provider.id}/${model.id}`)
+          print(`Modelo: ${provider.id}/${model.id}`)
+          return handled
+        }
         if (!args) {
           const models = harness.provider
             .models()
@@ -64,6 +93,28 @@ export function builtinCommands(): Command[] {
         }
         harness.switchModel(args)
         print(`Modelo: ${harness.provider.id}/${harness.model.id}`)
+        return handled
+      },
+    },
+    {
+      name: 'skills',
+      description: 'Elige una skill',
+      source: 'builtin',
+      async run({ harness, print, select, prefill }) {
+        const { skills } = harness
+        if (!skills.length) {
+          print('No hay skills (se cargan de .kyubi/skills y ~/.kyubi/skills)')
+          return handled
+        }
+        if (!harness.picker) {
+          print(skills.map((s) => `/${s.name} - ${s.description}`).join('\n'))
+          return handled
+        }
+        const index = await select(
+          'Skills',
+          skills.map((s) => ({ label: s.name, description: s.description })),
+        )
+        if (index !== null) prefill(`/${skills[index]!.name} `)
         return handled
       },
     },
