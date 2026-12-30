@@ -140,6 +140,14 @@ export class SessionStore {
     return forked
   }
 
+  // Agente principal con el que se usó la sesión (sin dato: no se ha cambiado)
+  get agent(): string | undefined {
+    const meta = this.entries.findLast(
+      (e) => e.type === 'meta' && e.key === 'agent',
+    )
+    return meta?.type === 'meta' ? String(meta.value) : undefined
+  }
+
   // Título del último `meta` de tipo title (generado o puesto con /rename)
   get title(): string | undefined {
     const meta = this.entries.findLast(

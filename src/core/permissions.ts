@@ -12,7 +12,8 @@
 import { updateConfigFile, type Config } from './config'
 import type { AnyTool } from './tools'
 
-export type PermissionMode = 'default' | 'acceptEdits' | 'plan'
+export const permissionModes = ['default', 'acceptEdits', 'plan'] as const
+export type PermissionMode = (typeof permissionModes)[number]
 export type PermissionRule = { tool: string; pattern?: string }
 export type PermissionAnswer = 'allow_once' | 'allow_always' | 'deny'
 export type Decision = 'allow' | 'ask' | 'deny'

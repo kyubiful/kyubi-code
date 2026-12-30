@@ -2,7 +2,13 @@
 // usan la TUI y el modo headless. Si algo se puede hacer desde la TUI, se hace
 // llamando a un métido de aquí, así que también funciona en headless
 
-import { agentTool, builtinAgents, loadAgents } from './agents/index'
+import {
+  agentTool,
+  agentToolRules,
+  checkTools,
+  builtinAgents,
+  loadAgents,
+} from './agents/index'
 import type { AgentDefinition, AgentToolInput } from './agents/types'
 import { builtinCommands } from './commands/builtin'
 import { loadCustomCommands } from './commands/custom'
@@ -67,13 +73,25 @@ export type HarnessOptions = {
   skills?: SkillMeta[]
   agents?: AgentDefinition[] // subagentes por defecto, los integrados
   session?: SessionStore // sesión retomada. Si no, se crea una nueva
+  flags?: { model: boolean; mode: boolean } // qué se ha pedido en la CLI
+  agent?: string // --agent: agente principal pedido en la CLI
 }
 
 export type CreateOption = {
   cwd: string
   overrides?: ConfigInput // flags de la CLI
+  agent?: string // --agent
   interactive?: boolean
   resume?: string // id de la sesión, o 'latest' para la más reciente (--continue)
+}
+
+// El agente principal de siempre: sin prompt ni límites añadidos
+const defaultAgent: AgentDefinition = {
+  name: 'kyubi',
+  description: 'El asistente de siempre',
+  mode: 'primary',
+  systemPrompt: '',
+  source: 'builtin',
 }
 
 export class Harness {
@@ -123,6 +141,11 @@ export class Harness {
       skills,
       agents,
       session,
+      agent: opts.agent,
+      flags: {
+        model: Boolean(overrides?.model || overrides?.provider),
+        mode: Boolean(overrides?.permissions?.mode),
+      },
     })
     await harness.connectMcp()
     await harness.sessionStart(session ? 'resume' : 'new')
@@ -210,12 +233,131 @@ export class Harness {
     }
 
     const agents = opts.agents ?? builtinAgents
-    if (agents.length) {
+    const primary = agents.filter(
+      (agent) => agent.mode === 'primary' || agent.mode === 'all',
+    )
+    // kyubi es el de siempre, salvo que definas uno con ese nombre
+    this.primaryAgents = primary.some((agent) => agent.name === 'kyubi')
+      ? primary
+      : [defaultAgent, ...primary]
+    const subagents = agents.filter((agent) => agent.mode !== 'primary')
+    this.subagents = subagents
+    if (subagents.length) {
       this.tools.register(
-        agentTool(agents, (definition, input, ctx) =>
+        agentTool(subagents, (definition, input, ctx) =>
           this.runSubagent(definition, input, ctx),
         ),
       )
+    }
+
+    // --agent manda sobre el de la sesión, y este sobre defaultAgent.
+    // Un kyubi.md propio vale sin pedirlo
+    const initial =
+      opts.agent ??
+      this.session.agent ??
+      this.config.defaultAgent ??
+      (this.primaryAgents.includes(defaultAgent) ? undefined : 'kyubi')
+    if (initial !== undefined) {
+      this.switchAgent(initial)
+      // Lo pedido en la línea de comandos manda sobre el agente
+      if (opts.flags?.model) {
+        this.provider = this.baseModel!.provider
+        this.model = this.baseModel!.model
+      }
+      if (opts.flags?.mode) this.permissions.mode = this.baseMode!
+      this.agent = this.createAgent(this.agent.messages)
+    }
+  }
+
+  readonly primaryAgents: AgentDefinition[]
+  private readonly subagents: AgentDefinition[]
+  private profile?: AgentDefinition // agente principal elegido; undefined = el de siempre
+  // Modelo y modo que tenías antes de que un agente impusiera los suyos
+  private baseModel?: { provider: Provider; model: ModelInfo }
+  private baseMode?: PermissionMode
+
+  get agentName(): string {
+    return this.profile?.name ?? 'kyubi'
+  }
+
+  // Cambia el agente principal. La conversación se conserva
+  switchAgent(name: string): void {
+    this.applyAgent(name)
+    // En una sesión sin nada escrito no se anota: no se crean sesiones vacías
+    if (this.session.leafId !== null) this.recordAgent()
+  }
+
+  private applyAgent(name: string): void {
+    const next = this.primaryAgents.find((agent) => agent.name === name)
+    if (!next)
+      throw new Error(
+        `No existe el agente "${name}". Disponibles: ${this.primaryAgents.map((a) => a.name).join(', ')}`,
+      )
+    const base =
+      this.profile?.model && this.baseModel
+        ? this.baseModel
+        : { provider: this.provider, model: this.model }
+    const mode =
+      this.profile?.permissionMode && this.baseMode
+        ? this.baseMode
+        : this.permissions.mode
+    // Primero lo que puede fallar (tools o provider mal escritos): o cambia todo o nada
+    this.checkAgentTools(next)
+    const { provider, model } = next.model
+      ? this.resolveModel(next.model, base.provider)
+      : base
+
+    this.baseModel = base
+    this.baseMode = mode
+    this.profile = next === defaultAgent ? undefined : next
+    this.provider = provider
+    this.model = model
+    this.permissions.mode = next.permissionMode ?? mode
+    const queued = this.agent.takeQueued()
+    this.agent = this.createAgent(this.agent.messages)
+    for (const text of queued) this.agent.enqueue(text)
+  }
+
+  // Pasa al siguiente agente. Los que fallen se saltan y se devuelven sus errores
+  cycleAgent(): string[] {
+    const names = this.primaryAgents.map((agent) => agent.name)
+    const at = names.indexOf(this.agentName)
+    const errors: string[] = []
+    for (let step = 1; step < names.length; step++) {
+      try {
+        this.switchAgent(names[(at + step) % names.length]!)
+        break
+      } catch (error) {
+        errors.push(errorMessage(error))
+      }
+    }
+    return errors
+  }
+
+  private checkAgentTools(agent: AgentDefinition): void {
+    checkTools(
+      agent,
+      this.tools.list().map((tool) => tool.name),
+      this.subagents.map((a) => a.name),
+    )
+  }
+
+  // La sesión recuerda con qué agente se usa, también si es kyubi
+  private recordAgent(): void {
+    if (this.agentName === this.session.agent) return
+    this.session.append({ type: 'meta', key: 'agent', value: this.agentName })
+  }
+
+  // "openai/gpt-5.2" o "gpt-5.2" (en el provider `current`)
+  private resolveModel(spec: string, current: Provider) {
+    const [providerId, modelId] = spec.includes('/')
+      ? spec.split('/', 2)
+      : [current.id, spec]
+    const provider =
+      providerId === current.id ? current : createProvider(providerId!)
+    return {
+      provider,
+      model: findModel(provider, modelId || provider.models()[0]!.id),
     }
   }
 
@@ -272,8 +414,16 @@ export class Harness {
     const tools = this.tools.filter(
       (tool) =>
         !['agent', 'enter_worktree', 'exit_worktree'].includes(tool.name) &&
-        (!allowed || allowed.some((rule) => matchesRule(rule, tool.name))),
+        (!allowed || allowed.some((rule) => matchesRule(rule, tool.name))) &&
+        // Un agente en modo plan tampoco escribe cuando se delega en él
+        (definition.permissionMode !== 'plan' || tool.readOnly),
     )
+
+    // Antes de crear nada: una tool o un provider mal escritos lanzan
+    this.checkAgentTools(definition)
+    const chosen = definition.model
+      ? this.resolveModel(definition.model, this.provider)
+      : { provider: this.provider, model: this.model }
 
     // Con isolation: 'worktree' (en la llamada o en la definición), el subagente
     // trabaja en su propia copia. Si no, donde esté el agente lo llama
@@ -292,10 +442,8 @@ export class Harness {
     session.append({ type: 'meta', key: 'title', value: input.description })
 
     const agent = new Agent({
-      provider: this.provider,
-      model: definition.model
-        ? findModel(this.provider, definition.model).id
-        : this.model.id,
+      provider: chosen.provider,
+      model: chosen.model.id,
       tools,
       system: `${definition.systemPrompt}\n\n${formatEnv(gatherEnv(cwd))}`,
       cwd,
@@ -350,7 +498,9 @@ export class Harness {
     const title = this.session.title
     // Es la misma conversación: sigue en el worktree en el que estaba
     const worktree = this.worktree
-    this.loadSession(this.session.fork())
+    // El agente es el actual, no el que hubiera anotado en la rama copiada
+    this.loadSession(this.session.fork(), { keepAgent: true })
+    this.recordAgent()
     if (worktree) {
       this.worktree = worktree
       const { path, main } = worktree
@@ -360,6 +510,7 @@ export class Harness {
   }
 
   rename(title: string): void {
+    this.recordAgent() // el título puede ser lo primero que se escribe
     this.session.append({ type: 'meta', key: 'title', value: title })
   }
 
@@ -394,12 +545,31 @@ export class Harness {
     await this.session.flush()
   }
 
+  // La tool `agent` con solo los subagentes permitidos
+  private agentToolFor(allowed: string[]) {
+    return agentTool(
+      this.subagents.filter((agent) => allowed.includes(agent.name)),
+      (definition, input, ctx) => this.runSubagent(definition, input, ctx),
+    )
+  }
+
   private createAgent(messages: Message[]): Agent {
+    const rules = this.profile?.tools && agentToolRules(this.profile.tools)
     return new Agent({
       provider: this.provider,
       model: this.model.id,
-      tools: this.tools,
-      system: this.system,
+      tools: rules
+        ? this.tools.view(
+            (tool) => rules.allows(tool.name),
+            (tool) =>
+              tool.name === 'agent' && rules.subagents
+                ? this.agentToolFor(rules.subagents)
+                : tool,
+          )
+        : this.tools,
+      system: this.profile
+        ? `${this.system}\n\n# Agente: ${this.profile.name}\n\n${this.profile.systemPrompt}`
+        : this.system,
       cwd: this.workdir,
       sessionId: this.session.id,
       permissions: this.permissions,
@@ -430,16 +600,9 @@ export class Harness {
   // "openai/gpt-5.2" cambia de provider y modelo. "gpt-5.2", solo de modelo
   // La conversación se conserva
   switchModel(spec: string): void {
-    const [providerId, modelId] = spec.includes('/')
-      ? spec.split('/', 2)
-      : [this.provider.id, spec]
-    if (providerId !== this.provider.id) {
-      this.provider = createProvider(providerId!)
-    }
-    this.model = findModel(
-      this.provider,
-      modelId || this.provider.models()[0]!.id,
-    )
+    const { provider, model } = this.resolveModel(spec, this.provider)
+    this.provider = provider
+    this.model = model
     this.agent = this.createAgent(this.agent.messages)
   }
 
@@ -449,7 +612,11 @@ export class Harness {
   }
 
   // Cambia a otra sesión (nueva o retomada)
-  loadSession(session: SessionStore): void {
+  loadSession(session: SessionStore, { keepAgent = false } = {}): void {
+    // Antes de cargar: si el agente de la sesión ya no vale, no se cambia nada.
+    // Sin anotar, para no escribir en la sesión que se deja
+    const saved = keepAgent ? undefined : session.agent
+    if (saved !== undefined && saved !== this.agentName) this.applyAgent(saved)
     this.worktree = undefined
     this.session = session
     this.tasks.tasks = session.tasks()
@@ -486,6 +653,7 @@ export class Harness {
       }
     }
 
+    this.recordAgent()
     yield* this.runAgent(text, signal)
 
     // Stop: un hook puede pedir que el agente siga (una vezm para evibar bucles)
@@ -636,14 +804,24 @@ export class Harness {
     const emit = (body: AgentEventBody) =>
       channel.push({ ...body, agentId: 'main' })
     let prompt: string | undefined
-    const agentBefore = this.agent
+    let shown = this.agent
+    // /clear, /resume...: si cambió el agente, la TUI se redibuja. Va antes del
+    // siguiente aviso, para que el redibujado no lo borre
+    const redraw = () => {
+      if (this.agent === shown) return
+      shown = this.agent
+      emit({ type: 'session_loaded', messages: this.agent.messages })
+    }
 
     this.commands
       .get(name)!
       .run({
         args,
         harness: this,
-        print: (text, level = 'info') => emit({ type: 'notice', level, text }),
+        print: (text, level = 'info') => {
+          redraw()
+          emit({ type: 'notice', level, text })
+        },
         prefill: (text) => emit({ type: 'prefill', text }),
         select: (title, options) => {
           if (!this.permissions.interactive) return Promise.resolve(null)
@@ -656,10 +834,7 @@ export class Harness {
         },
       })
       .then((result) => {
-        // /clear, /resume...: si cambió el agente, la TUI tiene que redibujarse
-        if (this.agent !== agentBefore) {
-          emit({ type: 'session_loaded', messages: this.agent.messages })
-        }
+        redraw()
         if (result.type === 'prompt') prompt = result.prompt
       })
       .catch((error) =>

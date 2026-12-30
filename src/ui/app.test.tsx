@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import type { AgentDefinition } from '../agents/types'
 import { testRender } from '@opentui/solid'
 import { ConfigSchema } from '../core/config.ts'
 import { Harness } from '../harness.ts'
@@ -14,12 +15,17 @@ afterEach(async () => {
   setup = undefined
 })
 
-async function start(script?: MockScript, skills?: SkillMeta[]) {
+async function start(
+  script?: MockScript,
+  skills?: SkillMeta[],
+  agents?: AgentDefinition[],
+) {
   const harness = new Harness({
     config: ConfigSchema.parse({ provider: 'mock' }),
     cwd: process.cwd(),
     provider: new MockProvider(script),
     skills,
+    agents,
   })
   setup = await testRender(() => <App harness={harness} onExit={() => {}} />, {
     width: 80,
@@ -114,6 +120,8 @@ test('el menú de / se recorre con las flechas y enter ejecuta el comando', asyn
   await send(t, 'echo: antes')
   await waitFor(t, 'La tool devolvió: antes')
   await t.mockInput.typeText('/')
+  await waitFor(t, '❯ /agents')
+  t.mockInput.pressArrow('down')
   await waitFor(t, '❯ /clear')
   t.mockInput.pressArrow('down')
   await waitFor(t, '❯ /compact')
@@ -128,11 +136,11 @@ test('el menú de / se recorre con las flechas y enter ejecuta el comando', asyn
 test('esc cierra el menú de /', async () => {
   const t = await start()
   await t.mockInput.typeText('/')
-  await waitFor(t, '❯ /clear')
+  await waitFor(t, '❯ /agents')
   t.mockInput.pressEscape()
   await Bun.sleep(80)
   await t.renderOnce()
-  expect(t.captureCharFrame()).not.toContain('❯ /clear')
+  expect(t.captureCharFrame()).not.toContain('❯ /agents')
 })
 
 test('enter en un comando con argumento obligatorio solo lo escribe', async () => {
@@ -155,7 +163,7 @@ test('/models abre un modal con buscador y cambia de provider y modelo', async (
   await t.mockInput.typeText(model.name)
   await waitFor(t, `❯ ${model.name}`)
   t.mockInput.pressEnter()
-  await waitFor(t, `kyubi · openai/${model.id}`)
+  await waitFor(t, `· openai/${model.id}`)
 })
 
 test('el modal se cierra con esc sin cambiar nada', async () => {
@@ -167,7 +175,7 @@ test('el modal se cierra con esc sin cambiar nada', async () => {
   await t.renderOnce()
   const frame = t.captureCharFrame()
   expect(frame).not.toContain('Elegir modelo')
-  expect(frame).toContain('kyubi · mock/')
+  expect(frame).toContain('· mock/')
 })
 
 test('/skills abre un modal y deja la skill escrita en la caja', async () => {
@@ -178,4 +186,33 @@ test('/skills abre un modal y deja la skill escrita en la caja', async () => {
   await waitFor(t, '/commit-style')
   await t.mockInput.typeText('para el login')
   await waitFor(t, '/commit-style para el login')
+})
+
+const reviewer = {
+  name: 'revisor',
+  description: 'Revisa cambios',
+  mode: 'primary' as const,
+  permissionMode: 'plan' as const,
+  systemPrompt: 'Eres un revisor.',
+  source: 'project' as const,
+}
+
+test('tab alterna el agente principal', async () => {
+  const t = await start(undefined, undefined, [reviewer])
+  await waitFor(t, 'kyubi · kyubi · mock/mock')
+  t.mockInput.pressTab()
+  const frame = await waitFor(t, 'kyubi · revisor · mock/mock')
+  expect(frame).toContain('modo plan')
+  t.mockInput.pressTab()
+  expect(await waitFor(t, 'kyubi · kyubi · mock/mock')).toContain('modo normal')
+})
+
+test('/agents abre el modal y cambia de agente', async () => {
+  const t = await start(undefined, undefined, [reviewer])
+  await send(t, '/agents')
+  await waitFor(t, 'Elegir agente')
+  await t.mockInput.typeText('revi')
+  await waitFor(t, '❯ revisor')
+  t.mockInput.pressEnter()
+  await waitFor(t, 'kyubi · revisor · mock/mock')
 })

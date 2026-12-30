@@ -458,7 +458,7 @@ export class Agent implements AgentRunner {
     }
   }
 
-  private takeQueued(): string[] {
+  takeQueued(): string[] {
     const queued = this.queued
     this.queued = []
     return queued
