@@ -1,19 +1,26 @@
-// El agent loop: llama al modelo, ejecuta las tools y repite
-import type { HookRunner } from '../hooks/runner'
-import { Channel } from './channel'
-import type { PermissionAnswer, Permissions } from './permissions'
-import type { QuestionAnswer } from './questions'
-import { Mutex } from './mutex'
-import type { AgentEvent, AgentEventBody } from './events'
-import { ProviderError, type Provider, type StopReason } from './provider'
-import { errorMessage, type ToolContext, type ToolRegistry } from './tools'
+// El agent loop: llama al modelo, ejecuta las tools que pide y repite.
+import type { HookRunner } from '../hooks/runner.ts'
+import { Channel } from './channel.ts'
+import type { AgentEvent } from './events.ts'
+import { Mutex } from './mutex.ts'
+import type { Permissions } from './permissions.ts'
+import { ProviderError, type Provider, type StopReason } from './provider.ts'
+import {
+  cancelled,
+  ToolRunner,
+  type Emit,
+  type ToolOutput,
+  type ToolResultBlock,
+  type ToolUse,
+} from './tool-runner.ts'
+import { errorMessage, type ToolRegistry } from './tools.ts'
 import {
   newId,
   userMessage,
   type ContentBlock,
   type Message,
   type Usage,
-} from './types'
+} from './types.ts'
 
 export type AgentOptions = {
   provider: Provider
@@ -24,18 +31,18 @@ export type AgentOptions = {
   maxTurns?: number
   agentId?: string
   parentAgentId?: string
-  messages?: Message[] // historial previo
-  retryBaseMs?: number // espera antes del primer reintento
+  messages?: Message[] // historial previo (resume, paso 17)
+  retryBaseMs?: number // espera antes del primer reintento (los tests usan 0)
   sessionId?: string // se pasa al provider para la caché de prompts
   permissions?: Permissions // sin permisos (tests), todo se permite
-  // Texto que se aade al final de cada petición sin guardarlo en el historial
-  // (ej. el recordatorio de tareas abiertas)
+  // Texto que se añade al final de cada petición sin guardarlo en el historial
+  // (p.ej. el recordatorio de tareas abiertas)
   reminder?: () => string | undefined
-  hooks?: HookRunner
+  hooks?: HookRunner // paso 20
   protectedRoot?: string // repo principal: no se escribe en él desde un worktree
-  dialogs?: Mutex // Los subagentes comparten el del agente principal
+  dialogs?: Mutex // los subagentes comparten el del agente principal (paso 23)
   // Antes de cada llamada al modelo: si devuelve algo, el historial se sustituye por
-  // la versión compactada. Lo decide el harness, que conoce la config
+  // la versión compactada (paso 19). Lo decide el harness, que conoce la config.
   maybeCompact?: (
     messages: Message[],
     lastUsage: Usage | undefined,
@@ -50,47 +57,55 @@ export type Compacted = {
   firstKeptId: string | null
 }
 
-// Lo que la TUI y los subagentes necesitan de un agente.
+// Lo que la UI y los subagentes necesitan de un agente. En el paso 25 lo
+// implementa también el agente delegado de Claude.
 export interface AgentRunner {
+  moveTo?(cwd: string, protectedRoot?: string, hooks?: HookRunner): void // solo los que usan nuestras tools
   run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent>
-  readonly messages: readonly Message[]
+  enqueue(text: string): void
+  takeQueued(): string[] // lo que aún no se ha entregado (al cambiar de agente)
+  readonly messages: Message[]
 }
-
-type Emit = (event: AgentEventBody) => void
-type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>
-type ToolResultBlock = Extract<ContentBlock, { type: 'tool_result' }>
 
 const MAX_RETRIES = 3
 
 export class Agent implements AgentRunner {
   readonly id: string
   messages: Message[]
-  // Mesnajes que el usuario escribe mientras el agente trabaja
+  // Mensajes que el usuario escribe mientras el agente trabaja
   private queued: string[] = []
-  // Un solo diálogo con el usuario a la vez compartido con los subagentes
-  private dialogs: Mutex
-  // Canal del run() en curso: los subagentes reenvían sus eventos por aquí
-  private channel: Channel<AgentEvent> | undefined
+  // Hooks, permisos y ejecución de cada tool
+  private toolRunner: ToolRunner
   // Uso del último turno: decide si hay que compactar
   private lastUsage: Usage | undefined
 
   constructor(private opts: AgentOptions) {
     this.id = opts.agentId ?? 'main'
     this.messages = opts.messages ?? []
-    this.dialogs = opts.dialogs ?? new Mutex()
+    this.toolRunner = new ToolRunner({
+      tools: opts.tools,
+      cwd: opts.cwd,
+      agentId: this.id,
+      // Un solo diálogo con el usuario a la vez (compartido con los subagentes)
+      dialogs: opts.dialogs ?? new Mutex(),
+      permissions: opts.permissions,
+      hooks: opts.hooks,
+      protectedRoot: opts.protectedRoot,
+    })
   }
 
   run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent> {
     const channel = new Channel<AgentEvent>()
-    this.channel = channel
     const emit: Emit = (event) =>
       channel.push({
         ...event,
         agentId: this.id,
         parentAgentId: this.opts.parentAgentId,
       })
+    // Los eventos de los subagentes ya traen su agentId: se reenvían tal cual
+    const out: ToolOutput = { emit, forward: (event) => channel.push(event) }
 
-    this.loop(input, signal, emit)
+    this.loop(input, signal, out)
       .catch((error) => {
         emit({ type: 'error', error: errorMessage(error), retryable: false })
         emit({ type: 'done', reason: 'error' })
@@ -100,10 +115,11 @@ export class Agent implements AgentRunner {
     return channel
   }
 
-  // Cambia la carpeta de trabajo en mitad de la conversación (worktree)
+  // Cambia la carpeta de trabajo en mitad de la conversación (worktrees).
   // Vale desde la siguiente tool
   moveTo(cwd: string, protectedRoot?: string, hooks?: HookRunner): void {
-    Object.assign(this.opts, { cwd, protectedRoot, hooks })
+    this.toolRunner.moveTo(cwd, protectedRoot, hooks)
+    Object.assign(this.opts, { cwd })
   }
 
   // Añade un mensaje del usuario que se entregará al modelo al final del turno actual
@@ -111,7 +127,8 @@ export class Agent implements AgentRunner {
     this.queued.push(text)
   }
 
-  private async loop(input: string, signal: AbortSignal, emit: Emit) {
+  private async loop(input: string, signal: AbortSignal, out: ToolOutput) {
+    const { emit } = out
     this.addMessage(userMessage(input), emit)
     const maxTurns = this.opts.maxTurns ?? 50
 
@@ -133,7 +150,7 @@ export class Agent implements AgentRunner {
         const results: ContentBlock[] = await this.runTools(
           toolUses,
           signal,
-          emit,
+          out,
         )
         // Los mensajes en cola viajan junto a los resultados
         for (const text of this.takeQueued())
@@ -151,7 +168,7 @@ export class Agent implements AgentRunner {
     emit({ type: 'done', reason: 'max_turns' })
   }
 
-  // Una llamada al modelo. Acumula los eventos en bloques y las reenvía a la TUI
+  // Una llamada al modelo. Acumula los eventos en bloques y los reenvía a la UI.
   private async streamTurn(
     signal: AbortSignal,
     emit: Emit,
@@ -171,7 +188,6 @@ export class Agent implements AgentRunner {
           },
           signal,
         )
-
         for await (const event of stream) {
           streamed = true
           switch (event.type) {
@@ -193,12 +209,13 @@ export class Agent implements AgentRunner {
               const last = blocks.at(-1)
               if (last?.type === 'thinking')
                 last.providerData = event.providerData
-              else
+              else {
                 blocks.push({
                   type: 'thinking',
                   text: '',
                   providerData: event.providerData,
                 })
+              }
               break
             }
             case 'tool_use':
@@ -230,6 +247,43 @@ export class Agent implements AgentRunner {
     }
   }
 
+  // Las tools de solo lectura seguidas se ejecutan en paralelo; las que escriben,
+  // una a una y en orden (dos edits al mismo archivo a la vez se pisarían).
+  private async runTools(
+    toolUses: ToolUse[],
+    signal: AbortSignal,
+    out: ToolOutput,
+  ): Promise<ToolResultBlock[]> {
+    const results: ToolResultBlock[] = []
+    let batch: ToolUse[] = []
+    const run = (use: ToolUse) => this.toolRunner.run(use, signal, out)
+    const flush = async () => {
+      results.push(...(await Promise.all(batch.map(run))))
+      batch = []
+    }
+    for (const use of toolUses) {
+      if (this.opts.tools.get(use.name)?.readOnly) {
+        batch.push(use)
+      } else {
+        await flush()
+        results.push(signal.aborted ? cancelled(use) : await run(use))
+      }
+    }
+    await flush()
+    return results
+  }
+
+  // Copia del historial con el recordatorio añadido al último mensaje del usuario
+  private withReminder(): Message[] {
+    const reminder = this.opts.reminder?.()
+    const last = this.messages.at(-1)
+    if (!reminder || last?.role !== 'user') return this.messages
+    return [
+      ...this.messages.slice(0, -1),
+      { ...last, content: [...last.content, { type: 'text', text: reminder }] },
+    ]
+  }
+
   private async compactIfNeeded(signal: AbortSignal, emit: Emit) {
     const compacted = await this.opts.maybeCompact?.(
       this.messages,
@@ -250,214 +304,6 @@ export class Agent implements AgentRunner {
     })
   }
 
-  // Las tools de solo lectura seguidas se ejecutan en pralelo. Las que escriben,
-  // una a una y en orden (dos edits al mismo archivo a la vez se pisarían)
-  private async runTools(
-    toolUses: ToolUse[],
-    signal: AbortSignal,
-    emit: Emit,
-  ): Promise<ToolResultBlock[]> {
-    const results: ToolResultBlock[] = []
-    let batch: ToolUse[] = []
-    const flush = async () => {
-      results.push(
-        ...(await Promise.all(
-          batch.map((use) => this.runTool(use, signal, emit)),
-        )),
-      )
-      batch = []
-    }
-    for (const use of toolUses) {
-      if (this.opts.tools.get(use.name)?.readOnly) {
-        batch.push(use)
-      } else {
-        await flush()
-        results.push(await this.runTool(use, signal, emit))
-      }
-    }
-    await flush()
-    return results
-  }
-
-  private async runTool(
-    use: ToolUse,
-    signal: AbortSignal,
-    emit: Emit,
-  ): Promise<ToolResultBlock> {
-    if (signal.aborted) return cancelled(use)
-    emit({
-      type: 'tool_start',
-      toolUseId: use.id,
-      name: use.name,
-      input: use.input,
-    })
-    const started = performance.now()
-
-    const hooks = this.opts.hooks
-    const warn = (warnings?: string[]) =>
-      warnings?.forEach((text) =>
-        emit({ type: 'notice', level: 'error', text }),
-      )
-    // PreToolUse: los hooks pueden bloquear la tool o cambiar su input
-    let input = use.input
-    let blocked: string | undefined
-    if (hooks?.has('PreToolUse')) {
-      const pre = await hooks.run(
-        { event: 'PreToolUse', toolName: use.name, input },
-        use.name,
-      )
-      warn(pre.warnings)
-      if (pre.decision === 'block')
-        blocked = `Bloqueado por un hook: ${pre.reason ?? ''}`
-      if (pre.updatedInput !== undefined) input = pre.updatedInput
-    }
-    const denied =
-      blocked ?? (await this.checkPermission({ ...use, input }, signal, emit))
-    const result = denied
-      ? { content: denied, isError: true }
-      : await this.opts.tools.run(
-          use.name,
-          input,
-          this.toolContext(signal, emit),
-        )
-
-    // PostToolUse: los hooks pueden añadir información para el modelo
-    if (!denied && hooks?.has('PostToolUse')) {
-      const post = await hooks.run(
-        {
-          event: 'PostToolUse',
-          toolName: use.name,
-          input,
-          result: result.content,
-          isError: result.isError,
-        },
-        use.name,
-      )
-      warn(post.warnings)
-      if (post.additionalContext)
-        result.content += `\n\n<hook>\n${post.additionalContext}\n</hook>`
-      if (post.decision === 'block')
-        result.content += `\n\n<hook>\n${post.reason ?? ''}\n</hook>`
-    }
-
-    emit({
-      type: 'tool_end',
-      toolUseId: use.id,
-      name: use.name,
-      result: result.content,
-      isError: result.isError,
-      durationMs: Math.round(performance.now() - started),
-    })
-    return {
-      type: 'tool_result',
-      toolUseId: use.id,
-      content: result.content,
-      isError: result.isError,
-    }
-  }
-
-  private toolContext(signal: AbortSignal, emit: Emit): ToolContext {
-    const interactive = this.opts.permissions?.interactive ?? true
-    return {
-      cwd: this.opts.cwd,
-      protectedRoot: this.opts.protectedRoot,
-      signal,
-      agentId: this.id,
-      emit,
-      // Reenvía tal cual los eventos de otro agente (los del subagente)
-      forward: (event) => this.channel?.push(event),
-      // Los cambios de archivos viajan como eventos: así llegan a la sesión en orden
-      recordFileChange: (change) => emit({ type: 'file_changed', change }),
-      ask: interactive
-        ? {
-            question: (questions) =>
-              this.dialogs.run(() =>
-                this.askUser<QuestionAnswer[] | null>(signal, null, (respond) =>
-                  emit({
-                    type: 'question_request',
-                    request: { requestId: newId(), questions, respond },
-                  }),
-                ),
-              ),
-          }
-        : undefined,
-    }
-  }
-
-  // Copia del historial con el recordatorio añadido al último mensaje del usuario
-  private withReminder(): Message[] {
-    const reminder = this.opts.reminder?.()
-    const last = this.messages.at(-1)
-    if (!reminder || last?.role !== 'user') return this.messages
-    return [
-      ...this.messages.slice(0, -1),
-      { ...last, content: [...last.content, { type: 'text', text: reminder }] },
-    ]
-  }
-
-  // Devuelve null si se puede ejecutar, o el mensaje para el modelo si no
-  private async checkPermission(
-    use: ToolUse,
-    signal: AbortSignal,
-    emit: Emit,
-  ): Promise<string | null> {
-    const permissions = this.opts.permissions
-    const tool = this.opts.tools.get(use.name)
-    // Sin permisos configurados (tests) o tool inexistente: el registry se encarga
-    if (!permissions || !tool) return null
-    // Con un input inválido no hay nada que ejecutar: el registry dará el error
-    const parsed = tool.schema.safeParse(use.input)
-    if (!parsed.success) return null
-
-    const target = tool.permissionTarget?.(parsed.data)
-    // Se evalúa dentro del mutex: si mientras esperábamos el usuario respondió
-    // "permitir siempre" a una petición igual, ya no hace falta preguntar
-    return this.dialogs.run(async () => {
-      const decision = permissions.evaluate(tool, target)
-      if (decision === 'allow') return null
-      if (decision === 'deny' || !permissions.interactive)
-        return permissions.denialMessage(tool, false)
-      const answer = await this.askUser<PermissionAnswer>(
-        signal,
-        'deny',
-        (respond) =>
-          emit({
-            type: 'permission_request',
-            request: {
-              requestId: newId(),
-              toolName: use.name,
-              input: use.input,
-              target,
-              respond,
-            },
-          }),
-      )
-      if (answer === 'deny') return permissions.denialMessage(tool, true)
-      if (answer === 'allow_always')
-        await permissions.allowAlways(tool.name, target)
-      return null
-    })
-  }
-
-  // Emite una petición a la TUI y espera a que llame a respond().
-  // Si el usuario cancela el turno mientras tanto, se responde `onAbort`.
-  private async askUser<T>(
-    signal: AbortSignal,
-    onAbort: T,
-    send: (respond: (answer: T) => void) => void,
-  ): Promise<T> {
-    if (signal.aborted) return onAbort
-    const { promise, resolve } = Promise.withResolvers<T>()
-    const abort = () => resolve(onAbort)
-    signal.addEventListener('abort', abort, { once: true })
-    send(resolve)
-    try {
-      return await promise
-    } finally {
-      signal.removeEventListener('abort', abort)
-    }
-  }
-
   takeQueued(): string[] {
     const queued = this.queued
     this.queued = []
@@ -467,15 +313,6 @@ export class Agent implements AgentRunner {
   private addMessage(message: Message, emit: Emit) {
     this.messages.push(message)
     emit({ type: 'message_added', message })
-  }
-}
-
-function cancelled(use: ToolUse): ToolResultBlock {
-  return {
-    type: 'tool_result',
-    toolUseId: use.id,
-    content: 'Cancelado por el usuario',
-    isError: true,
   }
 }
 
@@ -489,9 +326,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
         clearTimeout(timer)
         resolve()
       },
-      {
-        once: true,
-      },
+      { once: true },
     )
   })
 }
