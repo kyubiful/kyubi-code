@@ -103,7 +103,7 @@ Todo lo demás (config, permisos, sesiones, hooks, skills, MCP, subagentes) se c
 | [25. Claude (Agent SDK)](roadmap/25-claude-sdk.md) | Claude con tu suscripción | 192 |
 | [26. Claude (API)](roadmap/26-anthropic-api.md) | Claude con API key y tu propio loop | 207 |
 | [27. GitHub Copilot](roadmap/27-copilot.md) | Device flow, Chat Completions y los modelos de tu plan | 218 |
-| [28. Codex delegado](roadmap/28-codex-sdk.md) *(opcional)* | Codex SDK: otro enfoque para delegar el loop | 223 |
+| [28. Codex delegado](roadmap/28-codex-sdk.md) *(opcional)* | Codex SDK: otro enfoque para delegar el loop | 239 |
 
 ## Estructura final
 
@@ -165,7 +165,7 @@ src/
 La arquitectura está pensada para que lo nuevo sea casi siempre un archivo nuevo más una línea de registro:
 
 - **Una tool nueva**: un archivo en `src/tools/` con `defineTool({ name, description, schema, readOnly, permissionTarget, execute })` y añadirla en `builtinTools()` (`tools/index.ts`). Permisos, hooks, eventos, la TUI y las sesiones la tratan igual que a las demás sin tocar nada más.
-- **Un provider nuevo** (Gemini, Ollama, OpenRouter...): una carpeta en `src/providers/` con una clase que implemente `Provider` (`models()` y `stream()`) y su traductor de mensajes, más un `case` en `createProvider()`. Si el servicio es compatible con Chat Completions (Ollama, OpenRouter, Groq...), `providers/copilot/` es casi una plantilla: cambia el login y la URL. Si no, copia la estructura de `providers/anthropic/` y empieza por un test con un servidor simulado, como `anthropic.test.ts`.
+- **Un provider nuevo** (Gemini, Ollama, OpenRouter...): una carpeta en `src/providers/` con una clase que implemente `Provider` (`models()` y `stream()`) y su traductor de mensajes, más un `case` en `createProvider()`. `models()` devuelve una lista fija como respaldo; con un `fetchModels()` opcional se piden al servicio y se guardan en `~/.kyubi/models/` al hacer login y al abrir `/model` (`core/model-cache.ts`; `KYUBI_MODELS_REFRESH=off` desactiva lo segundo). Si el servicio es compatible con Chat Completions (Ollama, OpenRouter, Groq...), `providers/copilot/` es casi una plantilla: cambia el login y la URL. Si no, copia la estructura de `providers/anthropic/` y empieza por un test con un servidor simulado, como `anthropic.test.ts`.
 - **Un comando nuevo**: un objeto más en `builtinCommands()` (`commands/builtin.ts`), o sin tocar código, un `.md` en `.kyubi/commands/`.
 - **Un evento nuevo**: añádelo a `AgentEventBody` (`core/events.ts`) y TypeScript te señalará los `switch` que pueden manejarlo (`ui/store.ts`, `headless.ts`, `harness.ts → record`).
 - **Un diálogo nuevo con el usuario**: el patrón de `permission_request` / `question_request` / `select_request`: un evento con una función `respond`, una promesa que el loop espera, y un componente en `ui/components/` que la llama.
