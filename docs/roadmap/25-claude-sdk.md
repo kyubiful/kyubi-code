@@ -1,4 +1,4 @@
-[← Paso 24](24-worktrees.md) · [Índice](../ROADMAP.md) · [Paso 26 →](26-anthropic-api.md)
+[← Paso 24c](24c-agentes-principales.md) · [Índice](../ROADMAP.md) · [Paso 26 →](26-anthropic-api.md)
 
 # Paso 25 — Claude con tu suscripción (Agent SDK)
 
@@ -10,13 +10,14 @@ Los términos de Anthropic no permiten usar el token OAuth de la suscripción de
 
 **1. Refactor: `core/tool-runner.ts`.** Toda la ejecución de una tool (hooks, permisos, preguntas, eventos) sale de `agent.ts` a un `ToolRunner`. Así nuestro loop y el agente delegado ejecutan las tools exactamente igual. Es un refactor típico: aparece en cuanto hay un segundo usuario de un código.
 
-**2. `AgentRunner`** gana `enqueue`, y el harness trabaja con esa interfaz. `newRunner()` crea el agente adecuado para el provider.
+**2. `AgentRunner`** es la interfaz con la que trabaja el harness, con `enqueue` y `takeQueued`. `newRunner()` crea el agente adecuado para el provider **de cada agente**: un principal o un subagente con `model: claude/sonnet` usa el SDK aunque el resto no.
 
 **3. `providers/claude-sdk.ts`:**
 
 - `ClaudeSdkAgent` llama a `query()` del SDK con `tools: []` (sin las tools de Claude Code), `settingSources: []` (sin tu `CLAUDE.md` ni tus settings de Claude Code: manda la config de kyubi), **nuestras tools** expuestas con un servidor MCP en proceso (`createSdkMcpServer`) y `canUseTool` conectado a nuestros permisos.
 - `SdkMessageMapper` traduce los mensajes del SDK a nuestros eventos y mensajes, así las sesiones y la UI funcionan igual. El SDK manda cada mensaje del asistente en varios trozos con el mismo id, que se agrupan.
 - El SDK lleva su propia sesión: su id se guarda como entrada `meta` (`provider_session`) para retomarla con `--continue`. Si el SDK no conoce la conversación (después de `/model`, un rewind o un fork), se le pasa como texto (`transcript`).
+- **Las restricciones del paso 24c siguen valiendo**: el SDK solo recibe las tools que deja ver el agente (incluido el `agent` limitado), y `canUseTool` aplica su modo de permisos.
 - `ClaudeSdkProvider` es un provider "de un solo turno" sin tools, para lo que no necesita loop: títulos y resúmenes de compaction.
 
 ## Instala
@@ -32,7 +33,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 ### `src/harness.ts` (cambios)
 
 ````diff
-@@ -7,7 +7,7 @@ import { builtinCommands } from './commands/builtin.ts'
+@@ -13,7 +13,7 @@ import { builtinCommands } from './commands/builtin.ts'
  import { loadCustomCommands } from './commands/custom.ts'
  import { CommandRegistry, parseCommand } from './commands/index.ts'
  import type { Command } from './commands/types.ts'
@@ -41,7 +42,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  import { Channel } from './core/channel.ts'
  import {
    configPaths,
-@@ -34,6 +34,10 @@ import { messageText, newId, type Message, type Usage } from './core/types.ts'
+@@ -40,6 +40,10 @@ import { messageText, newId, type Message, type Usage } from './core/types.ts'
  import { UsageTracker } from './core/usage.ts'
  import { HookRunner } from './hooks/runner.ts'
  import { McpManager } from './mcp/manager.ts'
@@ -52,11 +53,12 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  import { createProvider } from './providers/index.ts'
  import {
    loadSkills,
-@@ -68,6 +72,21 @@ export type HarnessOptions = {
-   session?: SessionStore // sesión retomada; si no, se crea una nueva
+@@ -76,6 +80,22 @@ export type HarnessOptions = {
+   agent?: string // --agent: agente principal pedido en la CLI
  }
  
 +type RunnerOptions = {
++  provider: Provider // cada agente puede usar el suyo
 +  model: string
 +  tools: ToolRegistry
 +  system: string
@@ -74,7 +76,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  export type CreateOptions = {
    cwd: string
    overrides?: ConfigInput // flags de la CLI
-@@ -89,7 +108,7 @@ export class Harness {
+@@ -107,7 +127,7 @@ export class Harness {
    // Cambian con /model, /clear y /resume
    provider: Provider
    model: ModelInfo
@@ -83,7 +85,19 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
    session: SessionStore
    private lastMessageId: string | null = null
    // Worktree en el que se ha entrado durante la conversación
-@@ -198,7 +217,10 @@ export class Harness {
+@@ -177,7 +197,10 @@ export class Harness {
+     const result = await this.hooks.run({ event: 'SessionStart', source })
+     if (result.additionalContext) {
+       this.system += `\n\n# Contexto de los hooks\n\n${result.additionalContext}`
+-      this.agent = this.createAgent(this.agent.messages)
++      this.agent = this.createAgent(
++        this.agent.messages,
++        this.session.providerSession(CLAUDE_ID),
++      )
+     }
+   }
+ 
+@@ -222,7 +245,10 @@ export class Harness {
      ])
      this.session = opts.session ?? SessionStore.create(this.cwd)
      this.tasks.tasks = this.session.tasks()
@@ -95,7 +109,19 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
  
      for (const tool of worktreeTools(
        (name) => this.enterWorktree(name),
-@@ -232,7 +254,7 @@ export class Harness {
+@@ -264,7 +290,10 @@ export class Harness {
+         this.model = this.baseModel!.model
+       }
+       if (opts.flags?.mode) this.permissions.mode = this.baseMode!
+-      this.agent = this.createAgent(this.agent.messages)
++      this.agent = this.createAgent(
++        this.agent.messages,
++        this.session.providerSession(CLAUDE_ID),
++      )
+     }
+   }
+ 
+@@ -379,7 +408,7 @@ export class Harness {
      }
      this.worktree = await createWorktree(this.cwd, name)
      const { path, branch, main } = this.worktree
@@ -104,7 +130,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      return `Ahora trabajas en ${path} (rama ${branch}). Usa rutas relativas o de esta carpeta.`
    }
  
-@@ -245,7 +267,7 @@ export class Harness {
+@@ -392,7 +421,7 @@ export class Harness {
        `kyubi: cambios de ${worktree.name}`,
      )
      this.worktree = undefined
@@ -113,17 +139,16 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      if (!changed) {
        return removeWorktree(worktree)
          ? `De vuelta en ${this.cwd}. El worktree no tenía cambios y se ha borrado.`
-@@ -282,8 +304,7 @@ export class Harness {
+@@ -438,7 +467,7 @@ export class Harness {
      })
      session.append({ type: 'meta', key: 'title', value: input.description })
  
 -    const agent = new Agent({
--      provider: this.provider,
 +    const agent = this.newRunner({
-       model: definition.model
-         ? findModel(this.provider, definition.model).id
-         : this.model.id,
-@@ -293,12 +314,11 @@ export class Harness {
+       provider: chosen.provider,
+       model: chosen.model.id,
+       tools,
+@@ -447,12 +476,11 @@ export class Harness {
        agentId: `${definition.name}-${newId().slice(0, 6)}`,
        parentAgentId: ctx.agentId,
        sessionId: session.id,
@@ -137,19 +162,21 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      })
  
      let turns = 0
-@@ -334,22 +354,43 @@ export class Harness {
-     return `${answer || '(el subagente no devolvió texto)'}\n\n[subagente ${definition.name}: ${turns} turno/s, transcripción ${session.id.slice(0, 8)}]`
+@@ -496,9 +524,10 @@ export class Harness {
+     )
    }
  
 -  private createAgent(messages: Message[]): Agent {
--    return new Agent({
--      provider: this.provider,
 +  // `sdkSessionId`: al retomar una sesión de Claude (paso 25), la del lado del SDK
 +  private createAgent(messages: Message[], sdkSessionId?: string): AgentRunner {
+     const rules = this.profile?.tools && agentToolRules(this.profile.tools)
+-    return new Agent({
 +    return this.newRunner({
+       provider: this.provider,
        model: this.model.id,
-       tools: this.tools,
-       system: this.system,
+       tools: rules
+@@ -515,14 +544,34 @@ export class Harness {
+         : this.system,
        cwd: this.workdir,
        sessionId: this.session.id,
 -      permissions: this.permissions,
@@ -172,14 +199,13 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
 +      hooks: opts.hooks ?? this.hooks,
 +      dialogs: this.dialogs,
 +    }
-+    if (this.provider.id === CLAUDE_ID) {
++    if (opts.provider.id === CLAUDE_ID) {
 +      // El SDK hace su propia compaction: no le pasamos maybeCompact
 +      return new ClaudeSdkAgent({ ...opts, ...shared })
 +    }
 +    return new Agent({
 +      ...opts,
 +      ...shared,
-+      provider: this.provider,
 +      // El recordatorio de tareas y la compaction automática, solo en el principal
 +      reminder: opts.main ? () => this.tasks.reminder() : undefined,
 +      maybeCompact: opts.main
@@ -189,7 +215,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
      })
    }
  
-@@ -394,7 +435,10 @@ export class Harness {
+@@ -564,7 +613,10 @@ export class Harness {
      this.session = session
      this.tasks.tasks = session.tasks()
      this.usage.reset()
@@ -201,7 +227,7 @@ Archivo completo: créalo o reemplaza el que tengas. Cambios: aplica el diff (l�
    }
  
    // Copia la conversación a una sesión nueva y sigue en ella
-@@ -528,6 +572,13 @@ export class Harness {
+@@ -702,6 +754,13 @@ export class Harness {
        case 'tasks_updated':
          this.session.append({ type: 'tasks', tasks: event.tasks })
          break
@@ -285,6 +311,7 @@ export interface AgentRunner {
   moveTo?(cwd: string, protectedRoot?: string, hooks?: HookRunner): void // solo los que usan nuestras tools
   run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent>
   enqueue(text: string): void
+  takeQueued(): string[] // lo que aún no se ha entregado (al cambiar de agente)
   readonly messages: Message[]
 }
 
@@ -525,7 +552,7 @@ export class Agent implements AgentRunner {
     })
   }
 
-  private takeQueued(): string[] {
+  takeQueued(): string[] {
     const queued = this.queued
     this.queued = []
     return queued
@@ -563,7 +590,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 +  | { type: 'provider_session'; provider: string; id: string } // sesión del lado del provider (paso 25)
    | { type: 'file_changed'; change: FileChange } // write/edit: se guarda como checkpoint
    | { type: 'select_request'; request: SelectRequest } // un /comando pide elegir algo
- 
+   | { type: 'prefill'; text: string } // un /comando deja texto en la caja
 ````
 
 ### `src/core/tool-runner.ts` (nuevo)
@@ -990,6 +1017,10 @@ export class ClaudeSdkAgent implements AgentRunner {
     this.queued.push(text)
   }
 
+  takeQueued(): string[] {
+    return this.queued.splice(0)
+  }
+
   run(input: string, signal: AbortSignal): AsyncIterable<AgentEvent> {
     const channel = new Channel<AgentEvent>()
     const emit: Emit = (event) =>
@@ -1016,7 +1047,7 @@ export class ClaudeSdkAgent implements AgentRunner {
       const done = await this.runQuery(prompt, signal, out)
       if (done.reason !== 'completed' || signal.aborted) return out.emit(done)
       // Lo que el usuario escribió mientras tanto se envía como un mensaje nuevo
-      const queued = this.queued.splice(0)
+      const queued = this.takeQueued()
       prompt = queued.length ? queued.join('\n\n') : undefined
       if (prompt === undefined) out.emit(done)
     }
@@ -1346,10 +1377,11 @@ export async function loginProvider(
 ### `src/session/store.ts` (cambios)
 
 ````diff
-@@ -139,6 +139,17 @@ export class SessionStore {
-     return forked
+@@ -147,7 +147,18 @@ export class SessionStore {
+     return meta?.type === 'meta' ? String(meta.value) : undefined
    }
  
+-  // Título del último `meta` de tipo title (generado o puesto con /rename)
 +  // Id de la sesión del lado del provider (Claude Agent SDK), si la hay en la rama activa
 +  providerSession(provider: string): string | undefined {
 +    const meta = this.branch().findLast(
@@ -1361,9 +1393,10 @@ export async function loginProvider(
 +    return meta?.type === 'meta' ? (meta.value as { id: string }).id : undefined
 +  }
 +
-   // Título: el último `meta` de tipo title (generado o puesto con /rename)
++  // Título: el último `meta` de tipo title (generado o puesto con /rename)
    get title(): string | undefined {
      const meta = this.entries.findLast(
+       (e) => e.type === 'meta' && e.key === 'title',
 ````
 
 ### `src/providers/claude-sdk.test.ts` (nuevo)
@@ -1535,7 +1568,7 @@ test('con provider "claude" el harness usa el agente delegado', () => {
 ## Comprueba
 
 ```bash
-bun test                     # 118 tests (con mensajes del SDK simulados)
+bun test                     # 177 tests (con mensajes del SDK simulados)
 claude login                 # si no lo has hecho ya con Claude Code
 bun src/cli.ts -p "lee package.json y dime las dependencias" --provider claude
 bun run dev                  # y prueba /model claude/sonnet en mitad de una conversación
@@ -1549,4 +1582,4 @@ bun run dev                  # y prueba /model claude/sonnet en mitad de una con
 
 ---
 
-[← Paso 24](24-worktrees.md) · [Índice](../ROADMAP.md) · [Paso 26 →](26-anthropic-api.md)
+[← Paso 24c](24c-agentes-principales.md) · [Índice](../ROADMAP.md) · [Paso 26 →](26-anthropic-api.md)
