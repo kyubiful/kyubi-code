@@ -102,8 +102,8 @@ Todo lo demás (config, permisos, sesiones, hooks, skills, MCP, subagentes) se c
 | **Fase G — Más providers** | | |
 | [25. Claude (Agent SDK)](roadmap/25-claude-sdk.md) | Claude con tu suscripción | 192 |
 | [26. Claude (API)](roadmap/26-anthropic-api.md) | Claude con API key y tu propio loop | 207 |
-| [27. GitHub Copilot](roadmap/27-copilot.md) | Device flow, Chat Completions y los modelos de tu plan | 210 |
-| [28. Codex delegado](roadmap/28-codex-sdk.md) *(opcional)* | Codex SDK: otro enfoque para delegar el loop | 215 |
+| [27. GitHub Copilot](roadmap/27-copilot.md) | Device flow, Chat Completions y los modelos de tu plan | 218 |
+| [28. Codex delegado](roadmap/28-codex-sdk.md) *(opcional)* | Codex SDK: otro enfoque para delegar el loop | 223 |
 
 ## Estructura final
 

@@ -24,7 +24,9 @@ Es el formato "clásico" de OpenAI, que muchos servicios imitan (Ollama, OpenRou
 - los argumentos de las tools van como string JSON;
 - no hay bloques de thinking: se descartan.
 
-En el stream, los tool calls llegan a trozos identificados por `index`: el primer trozo trae el id y el nombre, y los siguientes van añadiendo partes de los argumentos. `ChatStreamMapper` los acumula y los emite completos al final, salvo que `finish_reason` sea `length` (el JSON podría estar cortado).
+En el stream, los tool calls llegan a trozos identificados por `index`: el primer trozo trae el id y el nombre, y los siguientes van añadiendo partes de los argumentos. `ChatStreamMapper` los acumula y los emite completos al final, salvo que `finish_reason` sea `length` (el JSON podría estar cortado) o `content_filter`. Si el stream acaba sin `finish_reason`, se ha cortado y la petición se reintenta.
+
+Además, para los modelos de Claude: la petición no puede terminar en un turno del asistente (tras una compaction se añade un `Continúa.`) y, en las peticiones sin tools (los resúmenes), las llamadas del historial viajan como texto.
 
 ### Las cabeceras
 
@@ -197,16 +199,26 @@ export async function getCopilotToken(): Promise<OAuthCredential> {
 
 // Token de GitHub → token de Copilot
 async function exchange(githubToken: string): Promise<OAuthCredential> {
-  const res = await fetch(
-    `${endpoints().githubApi}/copilot_internal/v2/token`,
-    {
+  let res: Response
+  try {
+    res = await fetch(`${endpoints().githubApi}/copilot_internal/v2/token`, {
       headers: {
         ...EDITOR_HEADERS,
         accept: 'application/json',
-        authorization: `Bearer ${githubToken}`,
+        authorization: `token ${githubToken}`, // este endpoint no usa "Bearer"
       },
-    },
-  )
+    })
+  } catch (error) {
+    throw new ProviderError(`Error de red: ${error}`, 'network', true)
+  }
+  // Un fallo temporal de GitHub no significa que haya que volver a iniciar sesión
+  if (res.status === 429 || res.status >= 500) {
+    throw new ProviderError(
+      `GitHub respondió ${res.status} al pedir el token de Copilot`,
+      res.status === 429 ? 'rate_limit' : 'overloaded',
+      true,
+    )
+  }
   if (!res.ok) {
     throw new ProviderError(
       `GitHub no ha dado un token de Copilot (${res.status}): ${await res.text()}. ¿Tienes una suscripción de Copilot activa?`,
@@ -250,6 +262,7 @@ import type {
   StopReason,
   ToolSpec,
 } from '../../core/provider.ts'
+import { ProviderError } from '../../core/provider.ts'
 import type { Message } from '../../core/types.ts'
 
 // --- Tipos (simplificados) de Chat Completions -------------------------------------
@@ -267,6 +280,7 @@ export type ChatMessage =
   | { role: 'tool'; tool_call_id: string; content: string }
 
 type Chunk = {
+  error?: { message?: string }
   choices?: {
     delta?: {
       content?: string | null
@@ -292,26 +306,42 @@ type Chunk = {
 // - cada tool_result es un mensaje propio con role "tool";
 // - los argumentos de las tools van como string JSON;
 // - no hay bloques de thinking: se descartan.
+//
+// `toolBlocks: false` (peticiones sin tools, como los resúmenes): los modelos de
+// Anthropic no admiten llamadas sin las tools declaradas, así que viajan como texto
 export function toChatMessages(
   system: string,
   messages: Message[],
+  { toolBlocks = true } = {},
 ): ChatMessage[] {
   const result: ChatMessage[] = [{ role: 'system', content: system }]
   for (const message of messages) {
     const texts: string[] = []
     const toolCalls: ToolCall[] = []
     for (const block of message.content) {
-      if (block.type === 'text') texts.push(block.text)
-      else if (block.type === 'tool_use') {
+      if (block.type === 'text') {
+        if (block.text.trim()) texts.push(block.text)
+      } else if (block.type === 'tool_use') {
+        if (!toolBlocks) {
+          texts.push(
+            `[Llamada a ${block.name}: ${JSON.stringify(block.input)}]`,
+          )
+          continue
+        }
         toolCalls.push({
           id: block.id,
           type: 'function',
           function: {
             name: block.name,
-            arguments: JSON.stringify(block.input),
+            // Un JSON mal formado se queda como texto: la API exige un objeto
+            arguments: JSON.stringify(isObject(block.input) ? block.input : {}),
           },
         })
       } else if (block.type === 'tool_result') {
+        if (!toolBlocks) {
+          texts.push(`[Resultado: ${block.content}]`)
+          continue
+        }
         result.push({
           role: 'tool',
           tool_call_id: block.toolUseId,
@@ -333,7 +363,15 @@ export function toChatMessages(
       result.push({ role: 'user', content: text })
     }
   }
+  // Los modelos de Anthropic no admiten que la petición termine en un turno del
+  // asistente. Pasa tras una compaction a mitad del loop (resumen + "Entendido")
+  if (result.at(-1)?.role === 'assistant')
+    result.push({ role: 'user', content: 'Continúa.' })
   return result
+}
+
+function isObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 export function toChatTools(tools: ToolSpec[]) {
@@ -357,6 +395,13 @@ export class ChatStreamMapper {
   private ended = false
 
   map(chunk: Chunk): ProviderEvent[] {
+    if (chunk.error) {
+      throw new ProviderError(
+        `Copilot: ${chunk.error.message ?? 'error en el stream'}`,
+        'overloaded',
+        true,
+      )
+    }
     const events: ProviderEvent[] = []
     for (const choice of chunk.choices ?? []) {
       const delta = choice.delta
@@ -393,10 +438,19 @@ export class ChatStreamMapper {
   end(): ProviderEvent[] {
     if (this.ended) return []
     this.ended = true
+    // Sin finish_reason la respuesta no ha terminado: se ha cortado el stream
+    if (!this.finish) {
+      throw new ProviderError(
+        'Copilot: la respuesta se ha cortado antes de terminar',
+        'network',
+        true,
+      )
+    }
     const events: ProviderEvent[] = []
-    // Con "length" el JSON de los argumentos puede estar cortado: no se ejecuta nada
-    const truncated = this.finish === 'length'
-    if (!truncated) {
+    // Con "length" el JSON de los argumentos puede estar cortado y con
+    // "content_filter" la respuesta se ha bloqueado: no se ejecuta nada
+    const blocked = this.finish === 'length' || this.finish === 'content_filter'
+    if (!blocked) {
       for (const call of [...this.calls.entries()]
         .sort(([a], [b]) => a - b)
         .map(([, c]) => c)) {
@@ -408,11 +462,18 @@ export class ChatStreamMapper {
         })
       }
     }
-    const stopReason: StopReason = truncated
-      ? 'max_tokens'
-      : this.calls.size
-        ? 'tool_use'
-        : 'end_turn'
+    if (this.finish === 'content_filter') {
+      events.push({
+        type: 'text_delta',
+        text: '\n\n[Copilot ha bloqueado la respuesta con su filtro de contenido]',
+      })
+    }
+    const stopReason: StopReason =
+      this.finish === 'length'
+        ? 'max_tokens'
+        : !blocked && this.calls.size
+          ? 'tool_use'
+          : 'end_turn'
     events.push({ type: 'done', stopReason })
     return events
   }
@@ -447,27 +508,19 @@ import { EDITOR_HEADERS, endpoints, getCopilotToken } from './auth.ts'
 import { ChatStreamMapper, toChatMessages, toChatTools } from './convert.ts'
 
 // Qué modelos tienes depende de tu plan. `kyubi login copilot` lista los tuyos;
-// con --model puedes usar cualquier otro id.
+// con --model puedes usar cualquier otro id que admita /chat/completions (los GPT-5
+// y posteriores no: solo funcionan con la Responses API).
 const MODELS: ModelInfo[] = [
-  {
-    id: 'gpt-4.1',
-    name: 'GPT-4.1',
-    contextWindow: 128_000,
-    maxOutputTokens: 16_000,
-  },
-  {
-    id: 'gpt-5-mini',
-    name: 'GPT-5 mini',
-    contextWindow: 128_000,
-    maxOutputTokens: 64_000,
-  },
-  {
-    id: 'claude-sonnet-4.5',
-    name: 'Claude Sonnet 4.5',
-    contextWindow: 128_000,
-    maxOutputTokens: 16_000,
-  },
-]
+  ['claude-sonnet-5.6', 'Claude Sonnet 5.6'],
+  ['claude-opus-5.5', 'Claude Opus 5.5'],
+  ['claude-haiku-5.5', 'Claude Haiku 5.5'],
+].map(([id, name]) => ({
+  id: id!,
+  name: name!,
+  // Límites prudentes: la ventana de 1M solo la ofrecen los clientes de GitHub
+  contextWindow: 128_000,
+  maxOutputTokens: 16_000,
+}))
 
 export class CopilotProvider implements Provider {
   readonly id = 'copilot'
@@ -480,7 +533,9 @@ export class CopilotProvider implements Provider {
     req: StreamRequest,
     signal: AbortSignal,
   ): AsyncIterable<ProviderEvent> {
-    const messages = toChatMessages(req.system, req.messages)
+    const messages = toChatMessages(req.system, req.messages, {
+      toolBlocks: req.tools.length > 0,
+    })
     const body = JSON.stringify({
       model: req.model,
       messages,
@@ -489,9 +544,13 @@ export class CopilotProvider implements Provider {
       stream_options: { include_usage: true }, // para recibir los tokens usados
     })
     // "agent" si la petición sigue a una tool (no la ha escrito el usuario)
-    const last = messages.at(-1)
+    // Se mira el historial, no `messages`, que puede llevar un "Continúa." añadido
+    const last = req.messages.at(-1)
     const initiator =
-      last?.role === 'tool' || last?.role === 'assistant' ? 'agent' : 'user'
+      last?.role === 'assistant' ||
+      last?.content.some((block) => block.type === 'tool_result')
+        ? 'agent'
+        : 'user'
 
     const { accessToken } = await getCopilotToken()
     let res: Response
@@ -517,39 +576,59 @@ export class CopilotProvider implements Provider {
       throw toProviderError(res.status, await res.text())
 
     const mapper = new ChatStreamMapper()
-    for await (const sse of parseSSE(res.body)) {
-      if (sse.data === '[DONE]') break
-      yield* mapper.map(JSON.parse(sse.data))
+    try {
+      for await (const sse of parseSSE(res.body)) {
+        if (sse.data === '[DONE]') break
+        yield* mapper.map(JSON.parse(sse.data))
+      }
+    } catch (error) {
+      if (signal.aborted || error instanceof ProviderError) throw error
+      throw new ProviderError(`Error de red: ${error}`, 'network', true)
     }
     yield* mapper.end()
   }
 }
 
-// Los modelos que permite tu plan (se muestra al hacer login)
+// Los modelos que permite tu plan (se muestra al hacer login). Es informativo:
+// si falla, el login ya está hecho y no debe dar error
 export async function listModels(): Promise<string[]> {
-  const { accessToken } = await getCopilotToken()
-  const res = await fetch(`${endpoints().copilot}/models`, {
-    headers: { ...EDITOR_HEADERS, authorization: `Bearer ${accessToken}` },
-  })
-  if (!res.ok) return []
-  const data = (await res.json()) as {
-    data: {
-      id: string
-      model_picker_enabled?: boolean
-      capabilities?: { type?: string }
-    }[]
+  try {
+    const { accessToken } = await getCopilotToken()
+    const res = await fetch(`${endpoints().copilot}/models`, {
+      headers: { ...EDITOR_HEADERS, authorization: `Bearer ${accessToken}` },
+    })
+    if (!res.ok) return []
+    const data = (await res.json()) as {
+      data: {
+        id: string
+        model_picker_enabled?: boolean
+        capabilities?: { type?: string }
+        supported_endpoints?: string[]
+      }[]
+    }
+    return data.data
+      .filter(
+        (m) =>
+          m.model_picker_enabled &&
+          m.capabilities?.type !== 'embeddings' &&
+          // Sin el campo, se asume que admite /chat/completions
+          (m.supported_endpoints?.includes('/chat/completions') ?? true),
+      )
+      .map((m) => m.id)
+  } catch {
+    return []
   }
-  return data.data
-    .filter(
-      (m) => m.model_picker_enabled && m.capabilities?.type !== 'embeddings',
-    )
-    .map((m) => m.id)
 }
 
 function toProviderError(status: number, body: string): ProviderError {
   const message = `Copilot respondió ${status}: ${body.slice(0, 500)}`
-  if (status === 401 || status === 403)
-    return new ProviderError(message, 'auth', false)
+  if (status === 401 || status === 403) {
+    return new ProviderError(
+      `${message}. Prueba: kyubi login copilot`,
+      'auth',
+      false,
+    )
+  }
   if (status === 429) return new ProviderError(message, 'rate_limit', true)
   if (status >= 500) return new ProviderError(message, 'overloaded', true)
   return new ProviderError(message, 'bad_request', false)
@@ -560,12 +639,12 @@ function toProviderError(status: number, body: string): ProviderError {
 
 ````ts
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { getCredential } from '../../core/auth-store.ts'
+import { getCredential, setCredential } from '../../core/auth-store.ts'
 import { Agent } from '../../core/agent.ts'
 import { ToolRegistry } from '../../core/tools.ts'
 import { echoTool } from '../../tools/echo.ts'
-import { login } from './auth.ts'
-import { toChatMessages } from './convert.ts'
+import { getCopilotToken, login } from './auth.ts'
+import { ChatStreamMapper, toChatMessages } from './convert.ts'
 import { CopilotProvider, listModels } from './index.ts'
 
 // Un servidor local hace de github.com, api.github.com y api.githubcopilot.com
@@ -597,7 +676,7 @@ const server = Bun.serve({
           : { access_token: 'gho_github' },
       ),
     '/copilot_internal/v2/token': (req) =>
-      req.headers.get('authorization') === 'Bearer gho_github'
+      req.headers.get('authorization') === 'token gho_github'
         ? Response.json({
             token: 'copilot_tok',
             expires_at: Math.floor(Date.now() / 1000) + 1800,
@@ -610,6 +689,12 @@ const server = Bun.serve({
             id: 'gpt-4.1',
             model_picker_enabled: true,
             capabilities: { type: 'chat' },
+          },
+          {
+            id: 'gpt-6-sol',
+            model_picker_enabled: true,
+            capabilities: { type: 'chat' },
+            supported_endpoints: ['/responses'],
           },
           {
             id: 'text-embedding-3-small',
@@ -704,7 +789,7 @@ test('device flow: muestra el código, espera la aprobación y guarda los tokens
 test('el agent loop funciona con Chat Completions (tool call a trozos)', async () => {
   const agent = new Agent({
     provider: new CopilotProvider(),
-    model: 'gpt-4.1',
+    model: 'claude-sonnet-5.6',
     tools: new ToolRegistry([echoTool]),
     system: 'sistema',
     cwd: '.',
@@ -774,14 +859,133 @@ test('toChatMessages descarta el thinking y pone los mensajes en cola tras los t
     { role: 'user', content: 'y además' },
   ])
 })
+
+const toolCall = (args: string, finish_reason?: string) => ({
+  choices: [
+    {
+      delta: {
+        tool_calls: [
+          { index: 0, id: 'c', function: { name: 'echo', arguments: args } },
+        ],
+      },
+      finish_reason,
+    },
+  ],
+})
+
+test('con content_filter no se ejecuta ninguna tool', () => {
+  const mapper = new ChatStreamMapper()
+  mapper.map(toolCall('{}', 'content_filter'))
+  expect(mapper.end().filter((e) => e.type === 'tool_use')).toEqual([])
+})
+
+test('un stream cortado sin finish_reason es un error reintentable', () => {
+  const mapper = new ChatStreamMapper()
+  mapper.map(toolCall('{"te'))
+  expect(() => mapper.end()).toThrow(
+    expect.objectContaining({ kind: 'network', retryable: true }),
+  )
+})
+
+test('un error a mitad del stream no se ignora', () => {
+  const mapper = new ChatStreamMapper()
+  expect(() => mapper.map({ error: { message: 'boom' } })).toThrow('boom')
+})
+
+test('el historial nunca termina en un turno del asistente', () => {
+  const result = toChatMessages('s', [
+    { id: '1', role: 'user', content: [{ type: 'text', text: 'resumen' }] },
+    { id: '2', role: 'assistant', content: [{ type: 'text', text: 'Vale.' }] },
+  ])
+  expect(result.at(-1)).toEqual({ role: 'user', content: 'Continúa.' })
+})
+
+test('un input de tool mal formado se envía como objeto vacío', () => {
+  const result = toChatMessages('s', [
+    {
+      id: '1',
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 't', name: 'echo', input: '{"a":' }],
+    },
+  ])
+  expect(result[1]).toMatchObject({
+    tool_calls: [{ function: { arguments: '{}' } }],
+  })
+})
+
+// Los resúmenes de compaction van sin tools, pero el historial las usó
+test('sin tools, las llamadas del historial viajan como texto', () => {
+  const result = toChatMessages(
+    's',
+    [
+      {
+        id: '1',
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 't', name: 'echo', input: {} }],
+      },
+      {
+        id: '2',
+        role: 'user',
+        content: [{ type: 'tool_result', toolUseId: 't', content: 'r' }],
+      },
+    ],
+    { toolBlocks: false },
+  )
+  expect(result.slice(1)).toEqual([
+    { role: 'assistant', content: '[Llamada a echo: {}]' },
+    { role: 'user', content: '[Resultado: r]' },
+  ])
+})
+
+test('un fallo temporal al renovar el token es reintentable', async () => {
+  const down = Bun.serve({
+    port: 0,
+    fetch: () => new Response('caído', { status: 503 }),
+  })
+  const previous = process.env.KYUBI_COPILOT_GITHUB_API_URL
+  process.env.KYUBI_COPILOT_GITHUB_API_URL = down.url.origin
+  try {
+    await setCredential('copilot', {
+      type: 'oauth',
+      accessToken: 'viejo',
+      refreshToken: 'gho_github',
+      expiresAt: 0,
+    })
+    await expect(getCopilotToken()).rejects.toMatchObject({
+      kind: 'overloaded',
+      retryable: true,
+    })
+  } finally {
+    process.env.KYUBI_COPILOT_GITHUB_API_URL = previous
+    down.stop(true)
+  }
+})
+
+test('si no se puede listar los modelos, el login no falla', async () => {
+  const previous = process.env.KYUBI_COPILOT_API_URL
+  const broken = Bun.serve({ port: 0, fetch: () => new Response('<html>') })
+  process.env.KYUBI_COPILOT_API_URL = broken.url.origin
+  try {
+    await setCredential('copilot', {
+      type: 'oauth',
+      accessToken: 't',
+      refreshToken: 'g',
+      expiresAt: Date.now() + 3600_000,
+    })
+    expect(await listModels()).toEqual([])
+  } finally {
+    process.env.KYUBI_COPILOT_API_URL = previous
+    broken.stop(true)
+  }
+})
 ````
 
 ## Comprueba
 
 ```bash
-bun test                                   # 210 tests: login, token y chat contra un GitHub simulado
+bun test                                   # 218 tests: login, token y chat contra un GitHub simulado
 bun src/cli.ts login copilot               # te muestra un código y la lista de modelos de tu plan
-bun src/cli.ts -p "lee package.json y resume el proyecto" --provider copilot --model gpt-4.1
+bun src/cli.ts -p "lee package.json y resume el proyecto" --provider copilot --model claude-sonnet-5.6
 ```
 
 ## Para entender (y trampas)
@@ -789,7 +993,7 @@ bun src/cli.ts -p "lee package.json y resume el proyecto" --provider copilot --m
 - **No es una API pública documentada.** Las URLs y cabeceras son las que usan opencode y otros clientes (sacadas de su código) y pueden cambiar. Si recibes 400 o 403, compara `EDITOR_HEADERS` con las versiones actuales del plugin de VS Code.
 - Revisa los términos de GitHub Copilot sobre usarlo desde clientes de terceros.
 - **No lo he probado contra GitHub real**, solo contra el servidor simulado del test, que reproduce los mismos endpoints.
-- Algunos modelos de Copilot (los `*-codex`, por ejemplo) solo funcionan con la Responses API y no con Chat Completions. Si un modelo responde que no admite `/chat/completions`, reutilizar `providers/openai/convert.ts` contra `${endpoints().copilot}/responses` es una buena extensión.
+- Los GPT-5 y posteriores solo funcionan con la Responses API, no con Chat Completions, así que `kyubi login copilot` no los lista. Añadirlos es una buena extensión: reutilizar `providers/openai/convert.ts` contra `${endpoints().copilot}/responses`.
 - Con Copilot Enterprise las URLs cambian (`api.<tu-dominio>`): ajústalas con las variables `KYUBI_COPILOT_*`.
 
 ---
