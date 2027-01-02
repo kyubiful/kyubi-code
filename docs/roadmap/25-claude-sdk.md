@@ -1897,7 +1897,7 @@ bun run dev                  # y prueba /model claude/sonnet en mitad de una con
 
 - **Esta parte no la he ejecutado contra Claude de verdad**, para no gastar tu suscripción. Los tests cubren la traducción con mensajes simulados y que el SDK acepta nuestras tools. Pruébalo tú y, si algo falla, `stderr: (data) => console.error(data)` en las opciones de `query` muestra lo que pasa dentro del SDK.
 - Los modelos son alias (`sonnet`, `opus`, `haiku`) que el SDK resuelve al más reciente de cada familia.
-- Lo que queda degradado: la compaction la hace el SDK por su cuenta, y tras un rewind o un fork el SDK recibe la conversación como texto en vez de su sesión.
+- La compaction automática de kyubi se aplica entre mensajes, porque el loop lo ejecuta el SDK; la suya sigue activa por si el contexto se llena a mitad de uno. Tras compactar, un rewind o un fork, el SDK recibe la conversación como texto (con las tools y sus resultados) en vez de su sesión. El código de este paso no incluye este cambio.
 
 ---
 
