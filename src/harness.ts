@@ -14,7 +14,12 @@ import { builtinCommands } from './commands/builtin'
 import { loadCustomCommands } from './commands/custom'
 import { CommandRegistry, parseCommand } from './commands/index'
 import type { Command } from './commands/types'
-import { Agent, type Compacted, type AgentRunner } from './core/agent'
+import {
+  Agent,
+  type AgentOptions,
+  type Compacted,
+  type AgentRunner,
+} from './core/agent'
 import { Channel } from './core/channel'
 import {
   configPaths,
@@ -617,20 +622,22 @@ export class Harness {
       dialogs: this.dialogs,
     }
 
+    // La compaction automática, solo en el principal
+    const maybeCompact: AgentOptions['maybeCompact'] = opts.main
+      ? (messages, lastUsage, signal) =>
+          this.maybeCompact(messages, lastUsage, signal)
+      : undefined
+
     if (opts.provider.id === CLAUDE_ID) {
-      // El SDK hace su propia compaction: no le pasamos maybeCompact
-      return new ClaudeSdkAgent({ ...opts, ...shared })
+      return new ClaudeSdkAgent({ ...opts, ...shared, maybeCompact })
     }
 
     return new Agent({
       ...opts,
       ...shared,
-      // El recordatorio de tareas y la compaction automática, solo en el principal
+      // El recordatorio de tareas, solo en el principal
       reminder: opts.main ? () => this.tasks.reminder() : undefined,
-      maybeCompact: opts.main
-        ? (messages, lastUsage, signal) =>
-            this.maybeCompact(messages, lastUsage, signal)
-        : undefined,
+      maybeCompact,
     })
   }
 

@@ -376,3 +376,129 @@ for (const schema of [
     expect(events.at(-1)).toMatchObject({ type: 'done', reason: 'completed' })
   })
 }
+
+test('transcript keeps tool calls and their results', () => {
+  const text = transcript([
+    { id: '1', role: 'user', content: [{ type: 'text', text: 'lee a.ts' }] },
+    {
+      id: '2',
+      role: 'assistant',
+      content: [
+        { type: 'tool_use', id: 't1', name: 'read', input: { path: 'a.ts' } },
+      ],
+    },
+    {
+      id: '3',
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          toolUseId: 't1',
+          content: 'no existe',
+          isError: true,
+        },
+      ],
+    },
+  ])
+  expect(text).toContain('Asistente: [tool read] {"path":"a.ts"}')
+  expect(text).toContain('Usuario: [error de tool] no existe')
+})
+
+// A harness on Claude with a fake SDK that reports `inputTokens` on every turn
+async function claudeTurns(inputTokens: number) {
+  const calls: { prompt: string; resume?: string }[] = []
+  const fake = (({ prompt, options }: any) =>
+    (async function* () {
+      const usage = { input_tokens: inputTokens, output_tokens: 1 }
+      // maxTurns 1 is the tool-less provider: titles and summaries
+      if (options.maxTurns === 1) {
+        yield streamText('RESUMEN')
+        yield { type: 'result', subtype: 'success', usage }
+        return
+      }
+      calls.push({ prompt, resume: options.resume })
+      yield { type: 'system', subtype: 'init', session_id: 'sdk-1' }
+      const reply = assistant(`msg_${calls.length}`, [
+        { type: 'text', text: 'Hecho' },
+      ])
+      reply.message.usage = { ...usage, cache_read_input_tokens: 0 }
+      yield reply
+      yield { type: 'result', subtype: 'success' }
+    })()) as unknown as typeof query
+  const h = new Harness({
+    config: ConfigSchema.parse({
+      provider: 'claude',
+      compaction: { keepLast: 0 },
+    }),
+    cwd: process.cwd(),
+    provider: new ClaudeSdkProvider(fake),
+  })
+  ;(h.agent as any).opts.query = fake
+  const events: string[] = []
+  for (const text of ['uno', 'dos'])
+    for await (const e of h.submit(text, new AbortController().signal))
+      events.push(e.type)
+  return { h, calls, events }
+}
+
+test('compacts before the next message once past the threshold', async () => {
+  const { h, calls, events } = await claudeTurns(170_000)
+  expect(events).toContain('compaction')
+  expect(calls[1]!.resume).toBeUndefined()
+  expect(calls[1]!.prompt).toContain('RESUMEN')
+  expect(calls[1]!.prompt).toEndWith('dos')
+  expect(h.session.messages()[0]!.id).toEndWith('-summary')
+})
+
+test('below the threshold the SDK session is resumed', async () => {
+  const { calls, events } = await claudeTurns(1_000)
+  expect(events).not.toContain('compaction')
+  expect(calls[1]).toEqual({ prompt: 'dos', resume: 'sdk-1' })
+})
+
+test('a long tool result is cut in the transcript', () => {
+  const text = transcript([
+    {
+      id: '1',
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          toolUseId: 't1',
+          content: 'x'.repeat(10_000),
+          isError: false,
+        },
+      ],
+    },
+  ])
+  expect(text.length).toBeLessThan(4_200)
+  expect(text).toEndWith('[recortado]')
+})
+
+test('a failed compaction does not block the message', async () => {
+  const resumed: (string | undefined)[] = []
+  const agent = new ClaudeSdkAgent({
+    model: 'sonnet',
+    system: '',
+    cwd: process.cwd(),
+    tools: new ToolRegistry([]),
+    sdkSessionId: 'sdk-1',
+    maybeCompact: async () => {
+      throw new Error('prompt too long')
+    },
+    query: (({ options }: any) =>
+      (async function* () {
+        resumed.push(options.resume)
+        yield { type: 'result', subtype: 'success' }
+      })()) as unknown as typeof query,
+  })
+  const events: any[] = []
+  for await (const e of agent.run('hola', new AbortController().signal))
+    events.push(e)
+
+  expect(resumed).toEqual(['sdk-1'])
+  expect(events.find((e) => e.type === 'notice')?.text).toContain(
+    'prompt too long',
+  )
+  expect(events.at(-1)).toMatchObject({ type: 'done', reason: 'completed' })
+})
