@@ -21,7 +21,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import type { AgentRunner } from '../core/agent'
+import type { AgentOptions, AgentRunner } from '../core/agent'
 import { Channel } from '../core/channel'
 import type { AgentEvent, AgentEventBody } from '../core/events'
 import type { HookRunner } from '../hooks/runner'
@@ -37,7 +37,6 @@ import type {
 import { ToolRunner, type Emit, type ToolOutput } from '../core/tool-runner'
 import { errorMessage, type ToolRegistry } from '../core/tools'
 import {
-  messageText,
   newId,
   userMessage,
   type ContentBlock,
@@ -196,6 +195,7 @@ export type ClaudeSdkAgentOptions = {
   parentAgentId?: string
   messages?: Message[]
   sdkSessionId?: string // para continuar la conversación del lado del SDK
+  maybeCompact?: AgentOptions['maybeCompact'] // nuestra compaction automática
   maxTurns?: number
   query?: typeof query // los tests pasan uno simulado
 }
@@ -204,6 +204,7 @@ export class ClaudeSdkAgent implements AgentRunner {
   readonly id: string
   messages: Message[]
   private sdkSessionId: string | undefined
+  private lastUsage: Usage | undefined
   private queued: string[] = []
   private toolRunner: ToolRunner
 
@@ -271,8 +272,9 @@ export class ClaudeSdkAgent implements AgentRunner {
     signal: AbortSignal,
     out: ToolOutput,
   ): Promise<DoneEvent> {
+    await this.compactIfNeeded(signal, out.emit)
     const user = userMessage(input)
-    // Sin sesión del SDK pero con historial (cambio de modelo, rewind, fork...):
+    // Sin sesión del SDK pero con historial (cambio de modelo, rewind, compaction...):
     // el SDK no conoce la conversación, así que se la pasamos como texto
     const prompt =
       !this.sdkSessionId && this.messages.length
@@ -284,8 +286,12 @@ export class ClaudeSdkAgent implements AgentRunner {
     signal.addEventListener('abort', () => abortController.abort(), {
       once: true,
     })
-    const mapper = new SdkMessageMapper(out.emit, (message) =>
-      this.addMessage(message, out.emit),
+    const mapper = new SdkMessageMapper(
+      (event) => {
+        if (event.type === 'usage') this.lastUsage = event.usage
+        out.emit(event)
+      },
+      (message) => this.addMessage(message, out.emit),
     )
 
     const messages = (this.opts.query ?? query)({
@@ -315,6 +321,40 @@ export class ClaudeSdkAgent implements AgentRunner {
     mapper.flush()
     const reason = signal.aborted ? 'aborted' : 'completed'
     return this.finish({ type: 'done', reason }, out.emit)
+  }
+
+  // El SDK ejecuta el loop, así que solo podemos compactar entre mensajes. Su
+  // compaction automática sigue activa por si el contexto se llena a mitad de uno
+  private async compactIfNeeded(signal: AbortSignal, emit: Emit) {
+    let compacted
+    try {
+      compacted = await this.opts.maybeCompact?.(
+        this.messages,
+        this.lastUsage,
+        signal,
+      )
+    } catch (error) {
+      if (signal.aborted) throw error
+      // Se sigue con la sesión del SDK, que tiene su propia compaction
+      emit({
+        type: 'notice',
+        level: 'error',
+        text: `No se pudo compactar: ${errorMessage(error)}`,
+      })
+    }
+    if (!compacted) return
+    const tokensBefore =
+      (this.lastUsage?.inputTokens ?? 0) + (this.lastUsage?.outputTokens ?? 0)
+    this.messages = compacted.messages
+    this.lastUsage = undefined
+    this.sdkSessionId = undefined // el SDK empieza otra sesión con el resumen
+    emit({
+      type: 'compaction',
+      summary: compacted.summary,
+      summaryId: compacted.summaryId,
+      firstKeptId: compacted.firstKeptId,
+      tokensBefore,
+    })
   }
 
   // La sesión del SDK se anota DESPUÉS de sus mensajes: así la sesión guardada
@@ -530,11 +570,33 @@ function stripPrefix(name: string): string {
   return name.startsWith(PREFIX) ? name.slice(PREFIX.length) : name
 }
 
+// Límite por resultado, para que el historial quepa aunque el SDK ya haya
+// compactado su propia sesión
+const MAX_RESULT = 4_000
+
+// Los bloques thinking no se reenvían
+function blockText(block: ContentBlock): string {
+  switch (block.type) {
+    case 'text':
+      return block.text
+    case 'tool_use':
+      return `[tool ${block.name}] ${JSON.stringify(block.input)}`
+    case 'tool_result':
+      return `[${block.isError ? 'error de tool' : 'resultado de tool'}] ${
+        block.content.length > MAX_RESULT
+          ? `${block.content.slice(0, MAX_RESULT)} [recortado]`
+          : block.content
+      }`
+    default:
+      return ''
+  }
+}
+
 // Historial como texto (para cuando el SDK no conoce la conversación)
 export function transcript(messages: readonly Message[]): string {
-  if (messages.length === 1) return messageText(messages[0]!)
+  if (messages.length === 1) return messages[0]!.content.map(blockText).join('')
   const lines = messages.flatMap((message) => {
-    const text = messageText(message).trim()
+    const text = message.content.map(blockText).join('\n').trim()
     return text
       ? [`${message.role === 'user' ? 'Usuario' : 'Asistente'}: ${text}`]
       : []
